@@ -44,6 +44,10 @@ const OVERLOAD_EMERGENCY_QUEUE_PCT: f64 = 0.80;
 const OVERLOAD_CLEAR_QUEUE_PCT: f64 = 0.30;
 const OVERLOAD_CLEAR_HOLD: Duration = Duration::from_secs(30);
 const OVERLOAD_SAMPLE_RATE_FLOOR: f64 = 0.01;
+/// The submit queue's depth counts toward overload only once its oldest
+/// share has waited this long, so a burst the submit workers drain at once
+/// does not hold the verifiers in Shed for the full clear hold.
+const OVERLOAD_SUBMIT_DEPTH_MIN_AGE: Duration = Duration::from_secs(2);
 const INVALID_SAMPLE_COUNT_THRESHOLD: u64 = 5;
 const FORCED_VALIDATION_QUARANTINE_THRESHOLD: f64 = 0.20;
 const PROVISIONAL_BACKLOG_VERIFIED_MULTIPLIER: f64 = 8.0;
@@ -2506,6 +2510,11 @@ impl ValidationInner {
                 snapshot.depth as f64 / self.config().regular_submit_queue_size() as f64
             })
             .unwrap_or_default();
+        let submit_backlogged = regular_submit
+            .as_ref()
+            .and_then(|snapshot| snapshot.oldest_age_millis)
+            .is_some_and(|age| Duration::from_millis(age) >= OVERLOAD_SUBMIT_DEPTH_MIN_AGE);
+        let submit_pct = if submit_backlogged { submit_pct } else { 0.0 };
         let queue_pct = validation_pct.max(submit_pct);
         let oldest_age = Duration::from_millis(
             regular_validation
@@ -6428,6 +6437,36 @@ mod tests {
         assert!(
             !result.verified,
             "submit backlog emergency should suppress discretionary full verification"
+        );
+    }
+
+    #[test]
+    fn fresh_submit_burst_does_not_trigger_overload_mode() {
+        let mut cfg = test_cfg();
+        cfg.regular_submit_queue = 8;
+        let engine = ValidationEngine::new(cfg, Arc::new(DeterministicTestHasher));
+        let submit_queue = Arc::new(QueueTracker::new(32));
+        engine.attach_submit_regular_queue(Arc::clone(&submit_queue));
+        let now = Instant::now();
+        let ids: Vec<u64> = (0..8)
+            .map(|_| submit_queue.push(now - Duration::from_millis(300)))
+            .collect();
+        assert_eq!(
+            engine.snapshot().overload_mode,
+            OverloadMode::Normal,
+            "a full submit queue the workers are draining is not overload"
+        );
+
+        for id in ids {
+            submit_queue.remove(id);
+        }
+        for _ in 0..5 {
+            submit_queue.push(now - OVERLOAD_SUBMIT_DEPTH_MIN_AGE);
+        }
+        assert_eq!(
+            engine.snapshot().overload_mode,
+            OverloadMode::Shed,
+            "a deep submit backlog that has waited counts toward overload"
         );
     }
 
