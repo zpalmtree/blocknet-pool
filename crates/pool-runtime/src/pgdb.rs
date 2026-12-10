@@ -2456,7 +2456,7 @@ impl PostgresStore {
         let since_ts = to_unix(since);
         let rows = self.conn().query(
             "SELECT
-                reject_reason AS reason,
+                CASE WHEN COALESCE(BTRIM(reject_reason), '') = '' THEN 'legacy / unknown' ELSE reject_reason END AS reason,
                 COUNT(*)::bigint AS rejected_count
              FROM shares
              WHERE created_at >= $1
@@ -2477,7 +2477,7 @@ impl PostgresStore {
     pub fn total_rejection_reason_counts(&self) -> Result<Vec<RejectionReasonCount>> {
         let live_rows = self.conn().query(
             "SELECT
-                reject_reason AS reason,
+                CASE WHEN COALESCE(BTRIM(reject_reason), '') = '' THEN 'legacy / unknown' ELSE reject_reason END AS reason,
                 COUNT(*)::bigint AS rejected_count
              FROM shares
              WHERE status NOT IN ('verified','provisional')
@@ -7440,7 +7440,7 @@ fn rollup_shares(
                 (day_start, reason, rejected_count)
              SELECT
                 (created_at / $1) * $1 AS day_start,
-                reject_reason AS reason,
+                CASE WHEN COALESCE(BTRIM(reject_reason), '') = '' THEN 'legacy / unknown' ELSE reject_reason END AS reason,
                 COUNT(*)::bigint AS rejected_count
              FROM {source}
              WHERE {filter}
@@ -8366,12 +8366,6 @@ CREATE INDEX IF NOT EXISTS idx_payout_daily_summaries_day_start
              WHERE status NOT IN ('verified', 'provisional')",
     )
     .context("ensure shares rejection analytics index")?;
-    conn.batch_execute(
-        "UPDATE shares SET reject_reason = 'legacy / unknown'
-             WHERE status NOT IN ('verified','provisional')
-               AND COALESCE(BTRIM(reject_reason), '') = ''",
-    )
-    .context("backfill legacy share rejection reasons")?;
     conn.batch_execute("ALTER TABLE shares ADD COLUMN IF NOT EXISTS claimed_hash TEXT")
         .context("ensure shares.claimed_hash column")?;
     conn.batch_execute("ALTER TABLE shares ADD COLUMN IF NOT EXISTS miner_version TEXT")
@@ -11993,6 +11987,37 @@ mod tests {
         assert_eq!(source_row.get::<_, i64>(0), 7);
     }
 
+    #[test]
+    fn rejection_reason_counts_label_missing_reasons_as_legacy() {
+        let Some(store) = test_store() else {
+            return;
+        };
+        let now = now_unix();
+        store
+            .conn()
+            .client
+            .batch_execute(&format!(
+                "INSERT INTO shares(job_id,miner,worker,difficulty,nonce,status,was_sampled,reject_reason,created_at)
+                 VALUES ('j','m','w',1,1,'rejected',false,NULL,{now}),
+                        ('j','m','w',1,2,'invalid',false,' ',{now}),
+                        ('j','m','w',1,3,'rejected',false,'stale job',{now}),
+                        ('j','m','w',1,4,'verified',false,NULL,{now})"
+            ))
+            .expect("fixture shares");
+        let expected = vec![
+            ("legacy / unknown".to_string(), 2),
+            ("stale job".to_string(), 1),
+        ];
+        let since: Vec<(String, u64)> = store
+            .rejection_reason_counts_since(UNIX_EPOCH + Duration::from_secs((now - 60) as u64))
+            .expect("recent rejection reasons")
+            .into_iter()
+            .map(|count| (count.reason, count.count))
+            .collect();
+        assert_eq!(since, expected);
+        assert_eq!(reason_totals(&store), expected);
+    }
+
     /// Live plus rolled-up rejection counts; retention must keep them whole.
     fn reason_totals(store: &PostgresStore) -> Vec<(String, u64)> {
         store
@@ -12577,7 +12602,8 @@ mod tests {
                         CASE n % 4 WHEN 0 THEN 'verified' WHEN 1 THEN 'provisional'
                                    WHEN 2 THEN 'rejected' ELSE 'invalid' END,
                         n % 5 = 0,
-                        CASE WHEN n % 4 >= 2 THEN 'low difficulty share' END,
+                        CASE WHEN n % 4 = 2 THEN 'low difficulty share'
+                             WHEN n % 8 = 3 THEN '  ' END,
                         {now} - n * 3000
                  FROM generate_series(1, 3000) n;
                  INSERT INTO share_job_replays(job_id, header_base, network_target, created_at)
