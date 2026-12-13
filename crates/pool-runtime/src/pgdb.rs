@@ -9,7 +9,7 @@ use anyhow::{anyhow, Context, Result};
 use parking_lot::{Mutex, MutexGuard};
 use postgres::{types::ToSql, Client, Config as PostgresConfig, NoTls, Row, Transaction};
 use serde::Deserialize;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::engine::{ShareRecord, SubmitRisk};
 use crate::share_dedupe::TEMPLATE_SHARE_CLAIM_RETENTION;
@@ -1732,14 +1732,15 @@ impl PostgresStore {
     }
 
     fn connect_client(url: &str, schema: Option<&str>, label: &str) -> Result<Client> {
-        let mut cfg =
-            PostgresConfig::from_str(url).with_context(|| format!("parse postgres {url}"))?;
+        // Errors name the target without the URL, which may carry a password.
+        let mut cfg = PostgresConfig::from_str(url).context("parse postgres url")?;
         if let Some(schema) = schema {
             let options = format!("-c search_path={schema}");
             cfg.options(&options);
         }
+        let target = postgres_target(&cfg);
         cfg.connect(NoTls)
-            .with_context(|| format!("connect postgres {url} ({label})"))
+            .with_context(|| format!("connect postgres {target} ({label})"))
     }
 
     pub fn connect(url: &str, pool_size: i32) -> Result<Arc<Self>> {
@@ -7708,9 +7709,96 @@ const SCHEMA_LOCK_TIMEOUT: &str = "500ms";
 const SCHEMA_SETUP_ATTEMPTS: u32 = 20;
 const SCHEMA_SETUP_RETRY_MAX: Duration = Duration::from_secs(5);
 
+/// Fingerprint of the schema setup source, from build.rs.
+const SCHEMA_FINGERPRINT: &str = env!("POOL_SCHEMA_FINGERPRINT");
+const SCHEMA_SETUP_LOCK_KEY_SQL: &str =
+    "hashtextextended('blocknet-pool:schema-setup:' || current_schema(), 0)";
+
+/// `user@host:port/dbname` for messages, never the password.
+fn postgres_target(cfg: &PostgresConfig) -> String {
+    let hosts = cfg
+        .get_hosts()
+        .iter()
+        .map(|host| match host {
+            postgres::config::Host::Tcp(name) => name.clone(),
+            #[cfg(unix)]
+            postgres::config::Host::Unix(path) => path.display().to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let ports = cfg
+        .get_ports()
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{}@{}:{}/{}",
+        cfg.get_user().unwrap_or(""),
+        hosts,
+        ports,
+        cfg.get_dbname().unwrap_or("")
+    )
+}
+
+/// Runs the schema setup once per schema source. Processes serialize on an
+/// advisory lock, so an API and monitor started together do not race each
+/// other's DDL. When the database already records this build's fingerprint
+/// the setup is skipped, so a restart takes no locks on the hot tables.
+/// Deleting the `pool_schema_state` row forces a full setup on next start.
+fn apply_schema_with_retry(conn: &mut Client) -> Result<()> {
+    conn.batch_execute(&format!(
+        "SELECT pg_advisory_lock({SCHEMA_SETUP_LOCK_KEY_SQL})"
+    ))
+    .context("take schema setup lock")?;
+    let result = apply_schema_if_changed(conn);
+    let unlock = conn
+        .batch_execute(&format!(
+            "SELECT pg_advisory_unlock({SCHEMA_SETUP_LOCK_KEY_SQL})"
+        ))
+        .context("release schema setup lock");
+    result?;
+    unlock
+}
+
+fn apply_schema_if_changed(conn: &mut Client) -> Result<()> {
+    conn.batch_execute(
+        "CREATE TABLE IF NOT EXISTS pool_schema_state (
+             singleton BOOLEAN PRIMARY KEY CHECK (singleton),
+             fingerprint TEXT NOT NULL,
+             applied_at BIGINT NOT NULL
+         )",
+    )
+    .context("ensure pool_schema_state table")?;
+    let applied: Option<String> = conn
+        .query_opt(
+            "SELECT fingerprint FROM pool_schema_state WHERE singleton",
+            &[],
+        )
+        .context("read schema fingerprint")?
+        .map(|row| row.get(0));
+    if applied.as_deref() == Some(SCHEMA_FINGERPRINT) {
+        info!(
+            fingerprint = SCHEMA_FINGERPRINT,
+            "postgres schema already set up by this build; skipping setup"
+        );
+        return Ok(());
+    }
+    apply_schema_retrying_locks(conn)?;
+    conn.execute(
+        "INSERT INTO pool_schema_state (singleton, fingerprint, applied_at)
+         VALUES (TRUE, $1, $2)
+         ON CONFLICT (singleton) DO UPDATE
+         SET fingerprint = EXCLUDED.fingerprint, applied_at = EXCLUDED.applied_at",
+        &[&SCHEMA_FINGERPRINT, &now_unix()],
+    )
+    .context("record schema fingerprint")?;
+    Ok(())
+}
+
 /// Runs the idempotent schema setup, retrying when a statement times out on
 /// a table lock or is chosen as a deadlock victim.
-fn apply_schema_with_retry(conn: &mut Client) -> Result<()> {
+fn apply_schema_retrying_locks(conn: &mut Client) -> Result<()> {
     conn.batch_execute(&format!("SET lock_timeout = '{SCHEMA_LOCK_TIMEOUT}'"))
         .context("set schema setup lock timeout")?;
     let mut attempt = 1;
@@ -8509,6 +8597,10 @@ mod tests {
             .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
             .expect("create isolated test schema");
         drop(PostgresStore::connect_with_schema(&url, 1, Some(&schema)).expect("first setup"));
+        // Force the next start through the full setup.
+        admin
+            .batch_execute(&format!("DELETE FROM {schema}.pool_schema_state"))
+            .expect("clear schema fingerprint");
 
         // A running engine mid-insert holds ROW EXCLUSIVE on shares, so the
         // setup's CREATE INDEX IF NOT EXISTS (SHARE) has to wait.
@@ -8551,6 +8643,86 @@ mod tests {
         admin
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .expect("drop test schema");
+    }
+
+    #[test]
+    fn schema_setup_is_skipped_for_the_same_build_postgres() {
+        let Ok(url) = std::env::var(POSTGRES_TEST_URL_ENV) else {
+            return;
+        };
+        let url = url.trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        let schema = format!(
+            "blocknet_pool_pgdb_skip_test_{}",
+            unique_suffix().replace('-', "_")
+        );
+        let mut admin = Client::connect(&url, NoTls).expect("connect postgres admin client");
+        admin
+            .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
+            .expect("create isolated test schema");
+        let index_exists = |admin: &mut Client| -> bool {
+            admin
+                .query_one(
+                    "SELECT to_regclass($1) IS NOT NULL",
+                    &[&format!("{schema}.idx_payouts_batch_id")],
+                )
+                .expect("check index")
+                .get(0)
+        };
+
+        // Two processes starting together serialize on the setup lock.
+        let starts = (0..2)
+            .map(|_| {
+                let url = url.clone();
+                let schema = schema.clone();
+                std::thread::spawn(move || {
+                    PostgresStore::connect_with_schema(&url, 1, Some(&schema)).map(drop)
+                })
+            })
+            .collect::<Vec<_>>();
+        for start in starts {
+            start.join().unwrap().expect("concurrent setup");
+        }
+        let recorded: String = admin
+            .query_one(
+                &format!("SELECT fingerprint FROM {schema}.pool_schema_state"),
+                &[],
+            )
+            .expect("read fingerprint")
+            .get(0);
+        assert_eq!(recorded, SCHEMA_FINGERPRINT);
+
+        // A restart of the same build leaves the schema alone.
+        admin
+            .batch_execute(&format!("DROP INDEX {schema}.idx_payouts_batch_id"))
+            .expect("drop index");
+        drop(PostgresStore::connect_with_schema(&url, 1, Some(&schema)).expect("restart"));
+        assert!(!index_exists(&mut admin), "same build re-ran schema setup");
+
+        // A different fingerprint runs the full setup again.
+        admin
+            .batch_execute(&format!(
+                "UPDATE {schema}.pool_schema_state SET fingerprint = 'older-build'"
+            ))
+            .expect("age fingerprint");
+        drop(PostgresStore::connect_with_schema(&url, 1, Some(&schema)).expect("upgrade"));
+        assert!(index_exists(&mut admin), "new build skipped schema setup");
+
+        admin
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .expect("drop test schema");
+    }
+
+    #[test]
+    fn postgres_target_omits_password() {
+        let cfg =
+            PostgresConfig::from_str("postgres://pool:hunter2secret@127.0.0.1:5432/blocknet_pool")
+                .unwrap();
+        let target = postgres_target(&cfg);
+        assert_eq!(target, "pool@127.0.0.1:5432/blocknet_pool");
+        assert!(!target.contains("hunter2secret"));
     }
 
     fn test_store() -> Option<Arc<PostgresStore>> {
