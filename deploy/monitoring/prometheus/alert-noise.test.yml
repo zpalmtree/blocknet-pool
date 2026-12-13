@@ -1,0 +1,101 @@
+rule_files: [blocknet-pool.rules.yml]
+evaluation_interval: 15s
+tests:
+- name: A stale fallback one scrape after expiry stays quiet
+  interval: 15s
+  input_series:
+  - series: blocknet_pool_monitor_template_submit_expired_responses_total
+    values: 13 14x10
+  - series: blocknet_pool_monitor_block_submit_full_fallback_stale_total
+    values: 13x1 14x9
+  alert_rule_test:
+  - {eval_time: 15s, alertname: BlocknetPoolTemplateExpiredAtBlockSubmit, exp_alerts: []}
+  - {eval_time: 1m, alertname: BlocknetPoolTemplateExpiredAtBlockSubmit, exp_alerts: []}
+- name: Non-stale fallback still warns
+  interval: 15s
+  input_series:
+  - series: blocknet_pool_monitor_template_submit_expired_responses_total
+    values: 13 14x10
+  - series: blocknet_pool_monitor_block_submit_full_fallback_stale_total
+    values: 13x11
+  alert_rule_test:
+  - {eval_time: 45s, alertname: BlocknetPoolTemplateExpiredAtBlockSubmit, exp_alerts: []}
+  - eval_time: 1m
+    alertname: BlocknetPoolTemplateExpiredAtBlockSubmit
+    exp_alerts:
+    - exp_labels: {severity: warning, visibility: private}
+      exp_annotations:
+        summary: Pool block submission required a non-stale full-block fallback
+        description: A block candidate reached the daemon after its compact template ID was unknown or expired, and the fallback outcome was not an expected stale tip race.
+- name: Monitor target disappears
+  interval: 15s
+  alert_rule_test:
+  - {eval_time: 45s, alertname: BlocknetPoolMonitorStale, exp_alerts: []}
+  - eval_time: 1m
+    alertname: BlocknetPoolMonitorStale
+    exp_alerts:
+    - exp_labels: {severity: critical, visibility: private, job: blocknet_pool_monitor}
+      exp_annotations:
+        summary: Pool monitor stopped updating
+        description: Check the pool monitor service and its Prometheus scrape. Fresh samples are unavailable.
+- name: Live listener but stale runtime
+  interval: 15s
+  input_series:
+  - series: blocknet_pool_monitor_stratum_up
+    values: 1x10
+  - series: blocknet_pool_monitor_db_up
+    values: 1x10
+  - series: blocknet_pool_monitor_stratum_snapshot_age_seconds
+    values: 32+15x8 0
+  alert_rule_test:
+  - {eval_time: 2m, alertname: BlocknetPoolStratumDown, exp_alerts: []}
+  - eval_time: 2m
+    alertname: BlocknetPoolRuntimeSnapshotStale
+    exp_alerts:
+    - exp_labels: {severity: warning, visibility: private}
+      exp_annotations:
+        summary: Stratum runtime data is stale
+        description: The listener responds but runtime data is missing or stale. Check snapshot persistence and share progress.
+  - {eval_time: 135s, alertname: BlocknetPoolRuntimeSnapshotStale, exp_alerts: []}
+- name: Pressure warning and escalation only on failed probes
+  interval: 15s
+  input_series:
+  - series: node_nf_conntrack_entries{job="node_exporter"}
+    values: 99x50
+  - series: node_nf_conntrack_entries_limit{job="node_exporter"}
+    values: 100x50
+  - series: probe_success{job="blackbox_tcp_stratum"}
+    values: 1x40 0 1x9
+  alert_rule_test:
+  - {eval_time: 9m, alertname: BlocknetPoolConntrackHigh, exp_alerts: []}
+  - eval_time: 10m
+    alertname: BlocknetPoolConntrackHigh
+    exp_alerts:
+    - &capacity
+      exp_labels: {job: node_exporter, severity: warning, visibility: private}
+      exp_annotations:
+        summary: Pool host connection tracking is above 85%
+        description: Check connection turnover and table capacity before the kernel starts dropping packets.
+  - eval_time: 675s
+    alertname: BlocknetPoolConntrackHigh
+    exp_alerts:
+    - *capacity
+    - exp_labels: {job: node_exporter, severity: critical, visibility: private}
+      exp_annotations:
+        summary: Stratum probes failed under connection tracking pressure
+        description: Check the pool host for dropped packets and connection tracking exhaustion.
+- name: Forced reconnects warn once per burst
+  interval: 15s
+  input_series:
+  - series: blocknet_pool_gateway_forced_reconnects_total
+    values: 0x4 2x4 1000x50
+  alert_rule_test:
+  - {eval_time: 2m, alertname: BlocknetPoolGatewayForcedReconnects, exp_alerts: []}
+  - eval_time: 3m
+    alertname: BlocknetPoolGatewayForcedReconnects
+    exp_alerts:
+    - exp_labels: {severity: warning, visibility: private}
+      exp_annotations:
+        summary: Gateway forced miners to reconnect
+        description: At least 100 sessions were forced to reconnect in ten minutes. Check the engine handover deadline.
+  - {eval_time: 13m, alertname: BlocknetPoolGatewayForcedReconnects, exp_alerts: []}

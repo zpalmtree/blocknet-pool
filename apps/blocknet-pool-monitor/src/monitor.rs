@@ -423,7 +423,96 @@ fn binomial_lower_tail(k: u64, n: u64, p: f64) -> f64 {
 
 #[derive(Clone, Default)]
 struct ConditionState {
-    failing_since: Option<SystemTime>,
+    last_failure: Option<MonitorIncidentUpsert>,
+}
+
+impl ConditionState {
+    fn observe(
+        &mut self,
+        condition: IncidentCondition,
+        now: SystemTime,
+        actions: &mut Vec<IncidentStoreAction>,
+    ) {
+        if condition.active {
+            let started_at = self
+                .last_failure
+                .as_ref()
+                .map_or(now, |failure| failure.started_at);
+            let failure = MonitorIncidentUpsert {
+                dedupe_key: condition.dedupe_key.to_string(),
+                kind: condition.kind.to_string(),
+                severity: condition.severity.to_string(),
+                visibility: condition.visibility.to_string(),
+                source: LOCAL_MONITOR_SOURCE.to_string(),
+                summary: condition
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| condition.kind.replace('_', " ")),
+                detail: condition.detail,
+                started_at,
+                updated_at: now,
+            };
+            if now.duration_since(started_at).unwrap_or_default() >= condition.threshold {
+                actions.push(IncidentStoreAction::Upsert(failure.clone()));
+            }
+            self.last_failure = Some(failure);
+            return;
+        }
+
+        // The threshold may first be reached on recovery. Keep the failure's
+        // detail and severity even when the healthy sample has its own detail.
+        if let Some(failure) = self.last_failure.take() {
+            if now.duration_since(failure.started_at).unwrap_or_default() >= condition.threshold {
+                actions.push(IncidentStoreAction::Upsert(failure));
+            }
+        }
+        // Also close any incident still open across a monitor restart.
+        actions.push(IncidentStoreAction::Resolve {
+            dedupe_key: condition.dedupe_key.to_string(),
+            ended_at: now,
+        });
+    }
+}
+
+impl IncidentState {
+    fn record_template_lag(
+        &mut self,
+        lag: Option<u64>,
+        now: SystemTime,
+        actions: &mut Vec<IncidentStoreAction>,
+    ) {
+        let lag = lag.unwrap_or_default();
+        let active = lag >= TEMPLATE_REFRESH_WARN_AFTER.as_millis() as u64;
+        self.peak_template_lag = if active {
+            self.peak_template_lag.max(lag)
+        } else {
+            0
+        };
+        self.template_stale.observe(
+            IncidentCondition {
+                dedupe_key: "local_template_stale",
+                kind: "template_stale",
+                severity: if self.peak_template_lag
+                    >= TEMPLATE_REFRESH_CRITICAL_AFTER.as_millis() as u64
+                {
+                    "critical"
+                } else {
+                    "warn"
+                },
+                visibility: "public",
+                active,
+                threshold: Duration::ZERO,
+                detail: active.then(|| {
+                    format!(
+                        "peak template refresh lag was {}s",
+                        self.peak_template_lag / 1000
+                    )
+                }),
+            },
+            now,
+            actions,
+        );
+    }
 }
 
 struct IncidentCondition {
@@ -440,6 +529,7 @@ struct IncidentCondition {
 struct SummaryStateInput {
     api_up: bool,
     stratum_up: bool,
+    snapshot_fresh: bool,
     db_up: bool,
     daemon_ready: bool,
     template_refresh_millis: Option<u64>,
@@ -457,6 +547,8 @@ struct IncidentState {
     api_down: ConditionState,
     db_down: ConditionState,
     stratum_down: ConditionState,
+    snapshot_stale: ConditionState,
+    peak_template_lag: u64,
     pool_activity_lost: ConditionState,
     daemon_down: ConditionState,
     daemon_syncing: ConditionState,
@@ -719,7 +811,8 @@ impl MonitorRuntime {
             reference_height_divergence_state(&reference_heights, HEIGHT_DIVERGENCE_THRESHOLD);
         let summary_state = summarize_state(SummaryStateInput {
             api_up: api.error.is_none(),
-            stratum_up: stratum.error.is_none() && stratum_snapshot_fresh,
+            stratum_up: stratum.error.is_none(),
+            snapshot_fresh: stratum_snapshot_fresh,
             db_up: db.error.is_none(),
             daemon_ready: daemon.value.as_ref().is_some_and(|status| !status.syncing),
             template_refresh_millis,
@@ -788,8 +881,7 @@ impl MonitorRuntime {
             .runtime_snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.jobs.last_refresh_millis);
-        let snapshot_stale = runtime_snapshot_age(now, sample.runtime_snapshot.as_ref())
-            .is_some_and(|age| age > STRATUM_SNAPSHOT_STALE_AFTER);
+        let snapshot_age = runtime_snapshot_age(now, sample.runtime_snapshot.as_ref());
         let validation_backlog = validation_backlog_state(
             sample.runtime_snapshot.as_ref(),
             validation_queue_capacity(&self.cfg),
@@ -807,13 +899,10 @@ impl MonitorRuntime {
             &sample.reference_heights,
             HEIGHT_DIVERGENCE_THRESHOLD,
         );
-        let reference_height_divergence_was_active = incidents
-            .reference_height_divergence
-            .failing_since
-            .is_some();
+        let reference_height_divergence_was_active =
+            incidents.reference_height_divergence.last_failure.is_some();
 
-        self.sync_condition(
-            &mut incidents.api_down,
+        incidents.api_down.observe(
             IncidentCondition {
                 dedupe_key: "local_api_down",
                 kind: "api_down",
@@ -825,9 +914,8 @@ impl MonitorRuntime {
             },
             now,
             &mut actions,
-        )?;
-        self.sync_condition(
-            &mut incidents.db_down,
+        );
+        incidents.db_down.observe(
             IncidentCondition {
                 dedupe_key: "local_database_down",
                 kind: "pool_database_down",
@@ -839,27 +927,37 @@ impl MonitorRuntime {
             },
             now,
             &mut actions,
-        )?;
-        self.sync_condition(
-            &mut incidents.stratum_down,
+        );
+        incidents.stratum_down.observe(
             IncidentCondition {
                 dedupe_key: "local_stratum_down",
                 kind: "stratum_down",
                 severity: "critical",
                 visibility: "public",
-                active: sample.stratum_probe.error.is_some() || snapshot_stale,
-                threshold: STRATUM_SNAPSHOT_STALE_AFTER,
-                detail: sample
-                    .stratum_probe
-                    .error
-                    .clone()
-                    .or_else(|| Some("persisted runtime snapshot is stale".to_string())),
+                active: sample.stratum_probe.error.is_some(),
+                threshold: Duration::from_secs(30),
+                detail: sample.stratum_probe.error.clone(),
             },
             now,
             &mut actions,
-        )?;
-        self.sync_condition(
-            &mut incidents.pool_activity_lost,
+        );
+        incidents.snapshot_stale.observe(
+            IncidentCondition {
+                dedupe_key: "local_stratum_snapshot_stale",
+                kind: "stratum_snapshot_stale",
+                severity: "warn",
+                visibility: "private",
+                active: snapshot_age.is_none_or(|age| age > STRATUM_SNAPSHOT_STALE_AFTER),
+                threshold: STRATUM_SNAPSHOT_STALE_AFTER,
+                detail: Some(match snapshot_age {
+                    Some(age) => format!("Stratum runtime snapshot is {}s old", age.as_secs()),
+                    None => "Stratum runtime snapshot is unavailable".into(),
+                }),
+            },
+            now,
+            &mut actions,
+        );
+        incidents.pool_activity_lost.observe(
             IncidentCondition {
                 dedupe_key: "local_pool_activity_lost",
                 kind: "pool_activity_lost",
@@ -877,9 +975,8 @@ impl MonitorRuntime {
             },
             now,
             &mut actions,
-        )?;
-        self.sync_condition(
-            &mut incidents.daemon_down,
+        );
+        incidents.daemon_down.observe(
             IncidentCondition {
                 dedupe_key: "local_daemon_down",
                 kind: "daemon_down",
@@ -891,9 +988,8 @@ impl MonitorRuntime {
             },
             now,
             &mut actions,
-        )?;
-        self.sync_condition(
-            &mut incidents.daemon_syncing,
+        );
+        incidents.daemon_syncing.observe(
             IncidentCondition {
                 dedupe_key: "local_daemon_syncing",
                 kind: "daemon_syncing",
@@ -905,9 +1001,8 @@ impl MonitorRuntime {
             },
             now,
             &mut actions,
-        )?;
-        self.sync_condition(
-            &mut incidents.daemon_slow_block_processing,
+        );
+        incidents.daemon_slow_block_processing.observe(
             IncidentCondition {
                 dedupe_key: "local_daemon_slow_block_processing",
                 kind: "daemon_slow_block_processing",
@@ -922,31 +1017,9 @@ impl MonitorRuntime {
             },
             now,
             &mut actions,
-        )?;
-        self.sync_condition(
-            &mut incidents.template_stale,
-            IncidentCondition {
-                dedupe_key: "local_template_stale",
-                kind: "template_stale",
-                severity: if template_refresh_millis
-                    .is_some_and(|lag| lag >= TEMPLATE_REFRESH_CRITICAL_AFTER.as_millis() as u64)
-                {
-                    "critical"
-                } else {
-                    "warn"
-                },
-                visibility: "public",
-                active: template_refresh_millis
-                    .is_some_and(|lag| lag >= TEMPLATE_REFRESH_WARN_AFTER.as_millis() as u64),
-                threshold: Duration::from_secs(0),
-                detail: template_refresh_millis
-                    .map(|lag| format!("latest template refresh lag is {}s", lag / 1000)),
-            },
-            now,
-            &mut actions,
-        )?;
-        self.sync_condition(
-            &mut incidents.validation_backlog,
+        );
+        incidents.record_template_lag(template_refresh_millis, now, &mut actions);
+        incidents.validation_backlog.observe(
             IncidentCondition {
                 dedupe_key: "local_validation_backlog",
                 kind: "validation_backlog",
@@ -961,9 +1034,8 @@ impl MonitorRuntime {
             },
             now,
             &mut actions,
-        )?;
-        self.sync_condition(
-            &mut incidents.payout_queue_stalled,
+        );
+        incidents.payout_queue_stalled.observe(
             IncidentCondition {
                 dedupe_key: "local_payout_queue_stalled",
                 kind: "payout_queue_stalled",
@@ -978,9 +1050,8 @@ impl MonitorRuntime {
             },
             now,
             &mut actions,
-        )?;
-        self.sync_condition(
-            &mut incidents.wallet_unavailable,
+        );
+        incidents.wallet_unavailable.observe(
             IncidentCondition {
                 dedupe_key: "local_wallet_unavailable",
                 kind: "wallet_unavailable",
@@ -992,9 +1063,8 @@ impl MonitorRuntime {
             },
             now,
             &mut actions,
-        )?;
-        self.sync_condition(
-            &mut incidents.share_ingest_stalled,
+        );
+        incidents.share_ingest_stalled.observe(
             IncidentCondition {
                 dedupe_key: "local_share_ingest_stalled",
                 kind: "share_ingest_stalled",
@@ -1009,9 +1079,8 @@ impl MonitorRuntime {
             },
             now,
             &mut actions,
-        )?;
-        self.sync_condition(
-            &mut incidents.reference_height_divergence,
+        );
+        incidents.reference_height_divergence.observe(
             IncidentCondition {
                 dedupe_key: "external_chain_height_divergence",
                 kind: "chain_height_divergence",
@@ -1025,11 +1094,9 @@ impl MonitorRuntime {
             },
             now,
             &mut actions,
-        )?;
-        let reference_height_divergence_is_active = incidents
-            .reference_height_divergence
-            .failing_since
-            .is_some();
+        );
+        let reference_height_divergence_is_active =
+            incidents.reference_height_divergence.last_failure.is_some();
         let reference_height_divergence_transition = match (
             reference_height_divergence_was_active,
             reference_height_divergence_is_active,
@@ -1070,66 +1137,6 @@ impl MonitorRuntime {
                     )
                 });
             self.notify_chain_divergence(transition, detail).await;
-        }
-
-        Ok(())
-    }
-
-    fn sync_condition(
-        &self,
-        state: &mut ConditionState,
-        condition: IncidentCondition,
-        now: SystemTime,
-        actions: &mut Vec<IncidentStoreAction>,
-    ) -> Result<()> {
-        if condition.active {
-            let started_at = *state.failing_since.get_or_insert(now);
-            if now.duration_since(started_at).unwrap_or_default() >= condition.threshold {
-                actions.push(IncidentStoreAction::Upsert(MonitorIncidentUpsert {
-                    dedupe_key: condition.dedupe_key.to_string(),
-                    kind: condition.kind.to_string(),
-                    severity: condition.severity.to_string(),
-                    visibility: condition.visibility.to_string(),
-                    source: LOCAL_MONITOR_SOURCE.to_string(),
-                    summary: condition
-                        .detail
-                        .clone()
-                        .unwrap_or_else(|| condition.kind.replace('_', " ")),
-                    detail: condition.detail,
-                    started_at,
-                    updated_at: now,
-                }));
-            }
-            return Ok(());
-        }
-
-        let dedupe_key_owned = condition.dedupe_key.to_string();
-        if let Some(started_at) = state.failing_since.take() {
-            if now.duration_since(started_at).unwrap_or_default() >= condition.threshold {
-                actions.push(IncidentStoreAction::Upsert(MonitorIncidentUpsert {
-                    dedupe_key: dedupe_key_owned.clone(),
-                    kind: condition.kind.to_string(),
-                    severity: condition.severity.to_string(),
-                    visibility: condition.visibility.to_string(),
-                    source: LOCAL_MONITOR_SOURCE.to_string(),
-                    summary: condition
-                        .detail
-                        .clone()
-                        .unwrap_or_else(|| format!("{} recovered", condition.kind)),
-                    detail: condition.detail,
-                    started_at,
-                    updated_at: now,
-                }));
-                actions.push(IncidentStoreAction::Resolve {
-                    dedupe_key: dedupe_key_owned,
-                    ended_at: now,
-                });
-            }
-        } else {
-            actions.push(IncidentStoreAction::Resolve {
-                dedupe_key: dedupe_key_owned,
-                ended_at: now,
-            });
         }
 
         Ok(())
@@ -2207,7 +2214,7 @@ fn summarize_state(input: SummaryStateInput) -> &'static str {
     if !input.api_up || !input.stratum_up || !input.db_up || !input.daemon_ready {
         return "down";
     }
-    if !input.wallet_ready {
+    if !input.wallet_ready || !input.snapshot_fresh {
         return "degraded";
     }
     if input
@@ -2366,7 +2373,7 @@ fn payout_queue_state(
         .payout_interval_duration()
         .saturating_mul(6)
         .max(Duration::from_secs(6 * 60 * 60));
-    let send_warn = Duration::from_secs(30 * 60);
+    let send_warn = Duration::from_secs(60 * 60);
     let send_critical = Duration::from_secs(2 * 60 * 60);
 
     let oldest_pending_age = summary
@@ -3345,6 +3352,7 @@ mod tests {
         SummaryStateInput {
             api_up: true,
             stratum_up: true,
+            snapshot_fresh: true,
             db_up: true,
             daemon_ready: true,
             template_refresh_millis: None,
@@ -4010,5 +4018,102 @@ mod tests {
         };
         let state = payout_queue_state(&cfg, now, Some(&summary)).expect("queue stall");
         assert_eq!(state.0, "warn");
+    }
+
+    #[test]
+    fn recovery_preserves_failure_even_when_first_confirmed_at_recovery() {
+        use super::{ConditionState, IncidentCondition, IncidentStoreAction};
+        let now = SystemTime::now();
+        for seconds in [20, 30, 40] {
+            let mut state = ConditionState::default();
+            let mut actions = vec![];
+            for step in (0..=seconds).step_by(10) {
+                let active = step < seconds;
+                state.observe(
+                    IncidentCondition {
+                        dedupe_key: "tcp",
+                        kind: "stratum_down",
+                        severity: if active { "critical" } else { "warn" },
+                        visibility: "public",
+                        threshold: Duration::from_secs(30),
+                        active,
+                        detail: Some(if active {
+                            format!("timeout {step}")
+                        } else {
+                            "healthy".into()
+                        }),
+                    },
+                    now + Duration::from_secs(step),
+                    &mut actions,
+                );
+            }
+            assert!(matches!(
+                actions.last(),
+                Some(IncidentStoreAction::Resolve { .. })
+            ));
+            if seconds < 30 {
+                assert_eq!(actions.len(), 1);
+            } else {
+                let IncidentStoreAction::Upsert(row) = &actions[actions.len() - 2] else {
+                    panic!("missing failure")
+                };
+                assert_eq!(row.summary, format!("timeout {}", seconds - 10));
+                assert_eq!(row.severity, "critical");
+                assert_eq!(row.started_at, now);
+            }
+        }
+    }
+
+    #[test]
+    fn stale_snapshot_degrades_health_without_reporting_a_listener_outage() {
+        let mut input = healthy_summary_input();
+        input.snapshot_fresh = false;
+        assert_eq!(summarize_state(input), "degraded");
+        input.stratum_up = false;
+        assert_eq!(summarize_state(input), "down");
+    }
+
+    #[test]
+    fn template_history_keeps_peak_until_recovery() {
+        let mut state = super::IncidentState::default();
+        let mut actions = vec![];
+        let peak = super::TEMPLATE_REFRESH_CRITICAL_AFTER.as_millis() as u64;
+        for lag in [
+            peak,
+            super::TEMPLATE_REFRESH_WARN_AFTER.as_millis() as u64,
+            0,
+        ] {
+            state.record_template_lag(Some(lag), SystemTime::now(), &mut actions);
+        }
+        let super::IncidentStoreAction::Upsert(row) = &actions[actions.len() - 2] else {
+            panic!("missing peak")
+        };
+        assert_eq!(
+            row.summary,
+            format!("peak template refresh lag was {}s", peak / 1000)
+        );
+        assert_eq!(row.severity, "critical");
+        assert_eq!(state.peak_template_lag, 0);
+    }
+
+    #[test]
+    fn mid_send_warning_waits_an_hour() {
+        let now = SystemTime::now();
+        for seconds in [1800, 3599, 3600, 7200] {
+            let summary = PendingPayoutSummary {
+                count: 1,
+                oldest_send_started_at: Some(now - Duration::from_secs(seconds)),
+                ..Default::default()
+            };
+            let severity = payout_queue_state(&Config::default(), now, Some(&summary)).map(|v| v.0);
+            assert_eq!(
+                severity,
+                match seconds {
+                    3600 => Some("warn"),
+                    7200 => Some("critical"),
+                    _ => None,
+                }
+            );
+        }
     }
 }

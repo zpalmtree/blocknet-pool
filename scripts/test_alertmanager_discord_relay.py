@@ -1,6 +1,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import tempfile
 import unittest
 from unittest import mock
 
@@ -19,6 +20,35 @@ def payload(status: str, severity: str) -> dict:
         "commonAnnotations": {"summary": "late"},
         "alerts": [{"labels": {"alertname": "BlocknetPoolGatewayRelayStalled"}}],
     }
+
+
+class DeliveryTests(unittest.TestCase):
+    def test_resolution_edits_only_its_own_group_across_restarts(self):
+        with tempfile.TemporaryDirectory() as state, mock.patch.dict(os.environ, {"STATE_DIRECTORY": state}), \
+                mock.patch.object(relay.request, "urlopen") as send:
+            send.return_value.__enter__.return_value.read.side_effect = [
+                b'{"id":"12"}', b'{"id":"34"}', b'{"id":"12"}']
+            url = "https://discord.com/api/webhooks/example/token?thread_id=99"
+            for group, status in [("a", "firing"), ("b", "firing"), ("a", "resolved")]:
+                relay.relay_alert(url, dict(payload(status, "critical"), groupKey=group))
+            opening, _, recovery = [call.args[0] for call in send.call_args_list]
+            self.assertEqual(opening.get_method(), "POST")
+            self.assertIn("wait=true", opening.full_url)
+            self.assertEqual(recovery.get_method(), "PATCH")
+            self.assertTrue(recovery.full_url.endswith("/messages/12?thread_id=99"))
+            self.assertEqual(relay.json.loads(recovery.data)["content"], "")
+            self.assertEqual([p.read_text() for p in Path(state).iterdir()], ["34"])
+
+    def test_failed_edit_keeps_reference_for_retry(self):
+        with tempfile.TemporaryDirectory() as state, mock.patch.dict(os.environ, {"STATE_DIRECTORY": state}), \
+                mock.patch.object(relay, "post_discord", side_effect=["123", OSError(), "123"]) as send:
+            relay.relay_alert("url", dict(payload("firing", "warning"), groupKey="a"))
+            recovered = dict(payload("resolved", "warning"), groupKey="a")
+            with self.assertRaises(OSError):
+                relay.relay_alert("url", recovered)
+            relay.relay_alert("url", recovered)
+            self.assertEqual(send.call_args.args[2], "123")
+            self.assertFalse(list(Path(state).iterdir()))
 
 
 class MentionTests(unittest.TestCase):

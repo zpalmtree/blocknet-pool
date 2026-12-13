@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
 import json
 import os
 import sys
+import threading
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib import parse, request
+from urllib import error, parse, request
 
 
 MAX_CONTENT_LEN = 1800
@@ -130,7 +133,17 @@ def format_alert(payload: dict, mention_user_id: str | None = None) -> dict:
     return message
 
 
-def post_discord(webhook: str, message: dict) -> None:
+def post_discord(webhook: str, message: dict, message_id: str | None = None) -> str:
+    url = parse.urlsplit(webhook)
+    query = [(k, v) for k, v in parse.parse_qsl(url.query) if k != "wait"]
+    if message_id:
+        if not message_id.isdecimal():
+            raise ValueError("Invalid message ID")
+        url = url._replace(path=url.path.rstrip("/") + "/messages/" + message_id)
+        message["content"] = ""  # Remove any original critical mention.
+    else:
+        query.append(("wait", "true"))
+    webhook = parse.urlunsplit(url._replace(query=parse.urlencode(query)))
     body = json.dumps(message).encode("utf-8")
     req = request.Request(
         webhook,
@@ -139,11 +152,45 @@ def post_discord(webhook: str, message: dict) -> None:
             "Content-Type": "application/json",
             "User-Agent": "blocknet-pool-alertmanager-discord-relay/1",
         },
-        method="POST",
+        method="PATCH" if message_id else "POST",
     )
     with request.urlopen(req, timeout=10) as resp:
-        if resp.status >= 300:
-            raise RuntimeError(f"discord webhook returned HTTP {resp.status}")
+        confirmed = json.loads(resp.read(65536)).get("id")
+        if not isinstance(confirmed, str) or not confirmed.isdecimal():
+            raise RuntimeError("Discord did not confirm delivery")
+        return confirmed
+
+
+delivery_lock = threading.Lock()
+
+
+def relay_alert(webhook: str, payload: dict) -> None:
+    message = format_alert(payload, critical_mention_user_id())
+    state_dir = os.environ.get("STATE_DIRECTORY")
+    group = payload.get("groupKey")
+    if not state_dir or not group:
+        post_discord(webhook, message)
+        return
+
+    # Only retain a Discord message ID per Alertmanager group. Serializing
+    # ensures a recovery cannot overtake a firing notification in flight.
+    key = hashlib.sha256((webhook + "\0" + group).encode()).hexdigest()
+    path = Path(state_dir) / key
+    with delivery_lock:
+        if payload.get("status") == "resolved":
+            previous = path.read_text().strip() if path.exists() else None
+            try:
+                post_discord(webhook, message, previous)
+            except error.HTTPError as exc:
+                if not previous or exc.code != 404:
+                    raise
+                post_discord(webhook, message)
+            path.unlink(missing_ok=True)
+        else:
+            confirmed = post_discord(webhook, message)
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(confirmed)
+            temporary.replace(path)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -173,11 +220,10 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length)
             payload = json.loads(raw.decode("utf-8"))
-            message = format_alert(payload, critical_mention_user_id())
-            post_discord(webhook, message)
+            relay_alert(webhook, payload)
         except Exception as exc:  # noqa: BLE001
-            self.log_error("relay failure: %s", exc)
-            self.send_error(502, str(exc))
+            self.log_error("relay failure: %s", type(exc).__name__)
+            self.send_error(502, "Discord delivery failed")
             return
 
         self.send_response(202)
