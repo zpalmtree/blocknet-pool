@@ -71,7 +71,11 @@ and a gateway restart.
    including a **block candidate**, still goes to the engine that can
    validate it and submit the block. `refill` requests go to the current
    engine, which answers `stale job` for another engine's jobs.
-4. Once every miner has moved and the stale-share grace has passed, the
+4. The deadline for moving miners is the longer of three minutes and the
+   time to replay all sessions at 200 per second plus one minute. The gateway
+   calculates it once when draining begins. Any sessions left on the old
+   engine at the deadline must reconnect.
+5. Once every miner has moved and the stale-share grace has passed, the
    gateway closes the old engine's virtual connections and sends `Retire`.
    The old engine exits with status 0 and its unit stops.
 
@@ -208,7 +212,7 @@ without closing frees its slot within about two minutes.
 - **Deploy Stratum**: `scripts/deploy_bntpool.sh --stratum-only`. In gateway
   mode it starts the idle instance (`blocknet-pool-stratum@a` or `@b`) on
   the new binary, waits for the gateway to retire the old one (it exits 0),
-  and moves the enable to the new instance. If the handover stalls for 10
+  and moves the enable to the new instance. If the handover stalls for 15
   minutes, both engines keep running and the deploy fails with the gateway's
   metrics.
 - **Change validation or vardiff settings**: edit config.json, then
@@ -220,7 +224,6 @@ without closing frees its slot within about two minutes.
   to the single Stratum service.
 - **Monitoring**: `127.0.0.1:24786/metrics` (`blocknet_pool_gateway_*`):
   miners, miners without an engine, miners on draining engines, engines,
-  migrations, replay failures, busy replies, retires, forced reconnects (miners
-  still on a draining engine after 3 minutes are reconnected so a handover
-  always completes), TLS miners and TLS handshake failures. Alerts: `BlocknetPoolGatewayNoEngine`,
+  migrations, replay failures, busy replies, retires, forced reconnects,
+  TLS miners and TLS handshake failures. Alerts: `BlocknetPoolGatewayNoEngine`,
   `BlocknetPoolGatewayMinersWithoutEngine`, `BlocknetPoolGatewayReplayFailures`.

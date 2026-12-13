@@ -44,8 +44,7 @@ pub struct Timings {
     pub engine_absent_timeout: Duration,
     /// Miners that never log in are disconnected after this.
     pub login_timeout: Duration,
-    /// Miners still on a draining engine after this are reconnected, so a
-    /// handover always completes.
+    /// Minimum time before forcing stragglers to reconnect.
     pub drain_deadline: Duration,
     pub tick: Duration,
 }
@@ -143,8 +142,8 @@ struct EngineLink {
     role: Option<GatewayRole>,
     /// Since when no miner has used this draining engine as current.
     drained_since: Option<Instant>,
-    /// Since when this engine has been draining.
-    draining_since: Option<Instant>,
+    /// Fixed at demotion, so new arrivals cannot extend the handover.
+    reconnect_at: Option<Instant>,
     retired: bool,
 }
 
@@ -183,7 +182,7 @@ impl Gateway {
                         hello: None,
                         role: None,
                         drained_since: None,
-                        draining_since: None,
+                        reconnect_at: None,
                         retired: false,
                     },
                 );
@@ -574,7 +573,13 @@ impl Gateway {
             }
             if link.role != Some(GatewayRole::Draining) {
                 link.role = Some(GatewayRole::Draining);
-                link.draining_since = Some(now);
+                // Budget one pass through the login queue at the replay rate,
+                // plus a minute for late replies and retries. A fixed three
+                // minutes would cut off healthy logins beyond 36,000 sessions.
+                let rate = u64::from(self.timings.migrate_per_second.max(1));
+                let pass_secs = (self.miners.len() as u64).div_ceil(rate);
+                let budget = Duration::from_secs(pass_secs + 60);
+                link.reconnect_at = Some(now + self.timings.drain_deadline.max(budget));
                 let _ = link.tx.try_send(role_frame(GatewayRole::Draining));
                 tracing::info!(engine = id, "engine draining");
             }
@@ -584,7 +589,7 @@ impl Gateway {
                 if link.role != Some(GatewayRole::Primary) {
                     link.role = Some(GatewayRole::Primary);
                     link.drained_since = None;
-                    link.draining_since = None;
+                    link.reconnect_at = None;
                     let _ = link.tx.try_send(role_frame(GatewayRole::Primary));
                     tracing::info!(engine = newest, "engine primary");
                 }
@@ -704,10 +709,7 @@ impl Gateway {
             let in_use = self.miners.values().any(|miner| miner.current == Some(*id));
             if in_use {
                 link.drained_since = None;
-                if link
-                    .draining_since
-                    .is_some_and(|since| now.duration_since(since) >= self.timings.drain_deadline)
-                {
+                if link.reconnect_at.is_some_and(|deadline| now >= deadline) {
                     overdue.push(*id);
                 }
                 continue;
@@ -1381,6 +1383,24 @@ mod tests {
         h.advance(Duration::from_millis(100));
         h.advance(Duration::from_secs(31));
         a.expect(FrameKind::Retire, 0);
+    }
+
+    #[test]
+    fn drain_budget_covers_the_initial_replay_queue_and_stays_bounded() {
+        let mut h = Harness::new();
+        h.gateway.timings.migrate_per_second = 1;
+        let mut a = h.engine(1, 100);
+        let _miners: Vec<_> = (1..=200)
+            .map(|conn| h.logged_in_miner(conn, &mut a, "j"))
+            .collect();
+        let _b = h.engine(2, 200);
+        h.advance(Duration::from_secs(180));
+        assert_eq!(h.metrics.forced_reconnects.load(Ordering::Relaxed), 0);
+        let _new = h.miner(201);
+        h.advance(Duration::from_secs(79));
+        assert_eq!(h.metrics.forced_reconnects.load(Ordering::Relaxed), 0);
+        h.advance(Duration::from_secs(1));
+        assert_eq!(h.metrics.forced_reconnects.load(Ordering::Relaxed), 200);
     }
 
     #[test]
