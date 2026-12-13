@@ -27,6 +27,9 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   exit 0
 fi
 
+# Old service journals can contain credential-bearing Postgres URLs.
+filter_logs="sed -E 's#postgres(ql)?://[^[:space:]]+#<redacted-postgres-url>#Ig'"
+
 host="${BNTPOOL_HOST:-bntpool}"
 remote_dir="${BNTPOOL_REMOTE_DIR:-/opt/blocknet/blocknet-pool}"
 api_service="${BNTPOOL_API_SERVICE:-blocknet-pool-api.service}"
@@ -65,7 +68,7 @@ ssh "${host}" "set -euo pipefail; \
   if [[ -f \"\${remote_dir}/deploy-info.txt\" ]]; then cat \"\${remote_dir}/deploy-info.txt\"; else echo 'deploy-info.txt missing'; fi; \
   echo '==> service active checks'; \
   for svc in \"\${api_service}\" \"\${stratum_service}\" \"\${monitor_service}\"; do \
-    systemctl is-active --quiet \"\${svc}\" || { sudo systemctl status \"\${svc}\" --no-pager -l || true; exit 1; }; \
+    systemctl is-active --quiet \"\${svc}\" || { sudo systemctl status \"\${svc}\" --no-pager -l | ${filter_logs} || true; exit 1; }; \
     echo \"active	\${svc}\"; \
   done; \
   if systemctl is-active --quiet \"\${recovery_service}\"; then \
@@ -73,7 +76,7 @@ ssh "${host}" "set -euo pipefail; \
   elif systemctl is-active --quiet \"\${recovery_socket}\"; then \
     echo \"active	\${recovery_socket}\"; \
   else \
-    sudo systemctl status \"\${recovery_service}\" \"\${recovery_socket}\" --no-pager -l || true; \
+    sudo systemctl status \"\${recovery_service}\" \"\${recovery_socket}\" --no-pager -l | ${filter_logs} || true; \
     exit 1; \
   fi; \
   echo '==> service state'; \
@@ -104,7 +107,7 @@ ssh "${host}" "set -euo pipefail; \
   done; \
   if [[ \"\${api_ready}\" != \"1\" ]]; then \
     echo \"API did not become ready after \${ready_attempts} attempts\" >&2; \
-    sudo systemctl status \"\${api_service}\" --no-pager -l || true; \
+    sudo systemctl status \"\${api_service}\" --no-pager -l | ${filter_logs} || true; \
     exit 1; \
   fi; \
   echo '==> listener state'; \
@@ -168,5 +171,5 @@ PY
   echo '==> warning logs'; \
   for svc in \"\${api_service}\" \"\${stratum_service}\" \"\${monitor_service}\" \"\${recovery_service}\"; do \
     echo \"warnings	\${svc}\"; \
-    sudo journalctl -u \"\${svc}\" --since \"\${since}\" -p warning --no-pager -n 80 || true; \
+    sudo journalctl -u \"\${svc}\" --since \"\${since}\" -p warning --no-pager -n 80 | ${filter_logs} || true; \
   done"

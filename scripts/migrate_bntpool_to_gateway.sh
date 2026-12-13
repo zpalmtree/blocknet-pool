@@ -102,8 +102,7 @@ ssh "${host}" "set -euo pipefail; \
   sudo install -m 0644 '${remote_dir}/deploy/systemd/blocknet-pool-gateway.service' /etc/systemd/system/blocknet-pool-gateway.service; \
   sudo install -m 0644 '${remote_dir}/deploy/systemd/blocknet-pool-stratum@.service' /etc/systemd/system/blocknet-pool-stratum@.service; \
   sudo install -m 0644 '${remote_dir}/deploy/systemd/blocknet-pool-monitor.service' /etc/systemd/system/blocknet-pool-monitor.service; \
-  sudo install -d -m 0755 /etc/systemd/system/postgresql@.service.d; \
-  sudo install -m 0644 '${remote_dir}/deploy/systemd/postgresql@.service.d/restart-blocknet-pool.conf' /etc/systemd/system/postgresql@.service.d/restart-blocknet-pool.conf; \
+  sudo rm -f /etc/systemd/system/postgresql@.service.d/restart-blocknet-pool.conf; \
   sudo systemctl daemon-reload"
 
 echo "==> swapping: stop Stratum, start the gateway, start blocknet-pool-stratum@a (miners reconnect once)"

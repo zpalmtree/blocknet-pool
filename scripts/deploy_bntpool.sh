@@ -117,6 +117,9 @@ if [[ "${skip_build}" == "1" && "${BNTPOOL_REMOTE_BUILD:-0}" == "1" ]]; then
   exit 1
 fi
 
+# Old service journals can contain credential-bearing Postgres URLs.
+filter_logs="sed -E 's#postgres(ql)?://[^[:space:]]+#<redacted-postgres-url>#Ig'"
+
 host="${BNTPOOL_HOST:-bntpool}"
 remote_dir="${BNTPOOL_REMOTE_DIR:-/opt/blocknet/blocknet-pool}"
 api_service="${BNTPOOL_API_SERVICE:-blocknet-pool-api.service}"
@@ -136,8 +139,7 @@ gateway_service="blocknet-pool-gateway.service"
 remote_monitor_bin="${remote_dir}/target/release/blocknet-pool-monitor"
 remote_recovery_bin="${remote_dir}/target/release/blocknet-pool-recoveryd"
 remote_deploy_info="${remote_dir}/deploy-info.txt"
-remote_postgres_dropin_dir="/etc/systemd/system/postgresql@.service.d"
-remote_postgres_dropin="${remote_postgres_dropin_dir}/restart-blocknet-pool.conf"
+remote_postgres_dropin="/etc/systemd/system/postgresql@.service.d/restart-blocknet-pool.conf"
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_dir="$(cd "${script_dir}/.." && pwd)"
@@ -237,7 +239,7 @@ wait_remote_service_active() {
       if [[ \"\${state}\" == 'active' ]]; then exit 0; fi; \
       sleep 1; \
     done; \
-    sudo systemctl status '${service}' --no-pager -l || true; \
+    sudo systemctl status '${service}' --no-pager -l | ${filter_logs} || true; \
     exit 1"
 }
 
@@ -259,7 +261,7 @@ handover_stratum_engine() {
     echo \"==> starting blocknet-pool-stratum@\$new; the gateway hands miners over from \${old:-none}\" >&2; \
     sudo systemctl start blocknet-pool-stratum@\$new.service; \
     for _ in \$(seq 1 30); do systemctl is-active --quiet blocknet-pool-stratum@\$new.service && break; sleep 1; done; \
-    systemctl is-active --quiet blocknet-pool-stratum@\$new.service || { echo \"blocknet-pool-stratum@\$new failed to start; miners stay on \$old\" >&2; sudo journalctl -u blocknet-pool-stratum@\$new.service --no-pager -n 40 >&2; exit 1; }; \
+    systemctl is-active --quiet blocknet-pool-stratum@\$new.service || { echo \"blocknet-pool-stratum@\$new failed to start; miners stay on \$old\" >&2; sudo journalctl -u blocknet-pool-stratum@\$new.service --no-pager -n 40 | ${filter_logs} >&2; exit 1; }; \
     if [[ -n \$old ]]; then \
       for _ in \$(seq 1 600); do systemctl is-active --quiet blocknet-pool-stratum@\$old.service || break; sleep 1; done; \
       if systemctl is-active --quiet blocknet-pool-stratum@\$old.service; then \
@@ -539,9 +541,11 @@ fi
 if [[ "${deploy_recovery}" == "1" ]]; then
   systemd_cmd+="sudo install -m 0644 '${remote_dir}/deploy/systemd/blocknet-pool-recoveryd.service' '/etc/systemd/system/${recovery_service}'; "
   systemd_cmd+="sudo install -m 0644 '${remote_dir}/deploy/systemd/blocknet-pool-recoveryd.socket' '/etc/systemd/system/${recovery_socket}'; "
-  systemd_cmd+="sudo install -m 0644 '${remote_dir}/deploy/systemd/blocknetd@.service' '/etc/systemd/system/blocknetd@.service'; "
-  systemd_cmd+="sudo install -d -m 0755 '${remote_postgres_dropin_dir}'; "
-  systemd_cmd+="sudo install -m 0644 '${remote_dir}/deploy/systemd/postgresql@.service.d/restart-blocknet-pool.conf' '${remote_postgres_dropin}'; "
+  # The daemon deploy and explicit recovery provisioning own blocknetd@.
+fi
+if [[ "${deploy_api}" == "1" && "${deploy_monitor}" == "1" ]]; then
+  # Retire the old pool hook. All three services reconnect through PoolStore.
+  systemd_cmd+="sudo rm -f '${remote_postgres_dropin}'; "
 fi
 systemd_cmd+="sudo systemctl daemon-reload; "
 if [[ "${deploy_monitor}" == "1" ]]; then
@@ -640,28 +644,28 @@ echo "==> recent API service logs"
 if [[ "${deploy_api}" == "0" ]]; then
   ssh "${host}" "set -euo pipefail; sudo systemctl is-active '${api_service}'"
 else
-  ssh "${host}" "set -euo pipefail; sudo journalctl -u '${api_service}' --no-pager -n 30"
+  ssh "${host}" "set -euo pipefail; sudo journalctl -u '${api_service}' --no-pager -n 30 | ${filter_logs}"
 fi
 
 echo "==> recent Stratum service logs"
 if [[ "${deploy_stratum}" == "0" ]]; then
   ssh "${host}" "set -euo pipefail; sudo systemctl is-active '${stratum_service}'"
 else
-  ssh "${host}" "set -euo pipefail; sudo journalctl -u '${stratum_service}' --no-pager -n 30"
+  ssh "${host}" "set -euo pipefail; sudo journalctl -u '${stratum_service}' --no-pager -n 30 | ${filter_logs}"
 fi
 
 echo "==> recent Monitor service logs"
 if [[ "${deploy_monitor}" == "0" ]]; then
   ssh "${host}" "set -euo pipefail; sudo systemctl is-active '${monitor_service}'"
 else
-  ssh "${host}" "set -euo pipefail; sudo journalctl -u '${monitor_service}' --no-pager -n 30"
+  ssh "${host}" "set -euo pipefail; sudo journalctl -u '${monitor_service}' --no-pager -n 30 | ${filter_logs}"
 fi
 
 echo "==> recent Recovery service logs"
 if [[ "${deploy_recovery}" == "0" ]]; then
   ssh "${host}" "set -euo pipefail; sudo systemctl is-active '${recovery_service}' >/dev/null 2>&1 || sudo systemctl is-active '${recovery_socket}'"
 else
-  ssh "${host}" "set -euo pipefail; sudo journalctl -u '${recovery_service}' --no-pager -n 30 || true"
+  ssh "${host}" "set -euo pipefail; sudo journalctl -u '${recovery_service}' --no-pager -n 30 | ${filter_logs} || true"
 fi
 
 if [[ "${skip_verify}" != "1" ]]; then
