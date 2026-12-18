@@ -56,6 +56,22 @@ def payout_destination_problem(row, valid_point, shared_addresses):
     return address_problem(account, valid_point)
 
 
+def payout_cap(config):
+    caps = (round(float(config.get(key, 0)) * 100_000_000)
+            for key in ("payout_max_per_recipient", "payout_max_total_per_tick"))
+    return min((value for value in caps if value > 0), default=None)
+
+
+def payout_threshold(row, minimum, memo_minimum, cap):
+    floor = memo_minimum if row["address"].startswith("memo:") else minimum
+    floor = max(floor, row.get("chosen_minimum") or 0)
+    if row["pending"] < floor:
+        return "below_minimum"
+    if cap is not None and cap < floor:
+        return "minimum_above_cap"
+    return "eligible"
+
+
 def audit(database, config_path, include_addresses):
     library = ctypes.util.find_library("sodium")
     if not library:
@@ -66,6 +82,7 @@ def audit(database, config_path, include_addresses):
     valid.restype = ctypes.c_int
     config = json.loads(Path(config_path).read_text())
     minimum = round(float(config["min_payout_amount"]) * 100_000_000)
+    cap = payout_cap(config)
     psql = ["sudo", "-n", "-u", "postgres", "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-d", database]
     has_destinations = subprocess.run(psql, input="SELECT to_regclass('payout_destinations') IS NOT NULL;", text=True, capture_output=True, check=True, timeout=20).stdout.strip() == "t"
     destination_fields = ", 'destination',d.address,'memo',d.memo" if has_destinations else ""
@@ -90,6 +107,9 @@ COMMIT;"""
     for line in result.stdout.splitlines():
         row = json.loads(line)
         problem = payout_destination_problem(row, valid, shared_addresses)
+        bucket = payout_threshold(row, minimum, memo_minimum, cap)
+        if not problem and bucket == "minimum_above_cap":
+            problem = "payout minimum exceeds operator cap"
         if problem:
             blocked = {"fingerprint": hashlib.sha256(row["address"].encode()).hexdigest()[:16], "amount_atomic": row["pending"], "reason": problem}
             if include_addresses:
@@ -97,14 +117,10 @@ COMMIT;"""
             report["blocked"].append(blocked)
             report["blocked_atomic"] += row["pending"]
         else:
-            account_minimum = memo_minimum if row["address"].startswith("memo:") else minimum
-            if row.get("chosen_minimum") is not None:
-                account_minimum = max(account_minimum, row["chosen_minimum"])
-            bucket = "eligible" if row["pending"] >= account_minimum else "below_minimum"
             report[bucket + "_count"] += 1
             report[bucket + "_atomic"] += row["pending"]
     report["blocked_count"] = len(report["blocked"])
-    report["resolution"] = "Keep blocked balances credited. Establish ownership and a validated replacement destination through operator review before any separately authorized ledger change."
+    report["resolution"] = "Keep blocked balances credited. Check operator caps against payout minimums. Establish ownership and a validated replacement destination through operator review before any separately authorized ledger change."
     print(json.dumps(report, indent=2))
 
 

@@ -51,7 +51,10 @@ output transfer; older daemons that ignore the query remain compatible.
 
 The persisted runtime `payouts` snapshot includes `queued_recipient_count`,
 `continuation_required`, `blocked_address_count`, and `blocked_address_amount`
-(atomic units). Blocked balances remain credited and are excluded from sends.
+(atomic units). The `blocked_by_reason` map reports a count and amount for
+each cause in the last completed scan. Causes include `invalid_address`,
+`missing_memo`, `unresolved_destination`, and `minimum_above_cap`.
+Blocked balances remain credited and are excluded from sends.
 For a read-only mainnet report, run `python3 scripts/audit_payout_balances.py`;
 use `--include-addresses` only when an operator needs the destinations. The script
 uses SSH, local PostgreSQL read-only queries, and libsodium key validation.
@@ -458,6 +461,11 @@ unchanged: same port, gateway, vardiff, verification, memos and payouts.
   - `payout_max_recipients_per_tick`
   - `payout_max_total_per_tick`
   - `payout_max_per_recipient`
+- Both amount caps limit each payment. The planner honors the account's
+  minimum even when reducing a payment for wallet liquidity. If the
+  minimum exceeds a cap, the balance stays credited. If the remaining
+  sweep budget cannot cover the next payment, the oldest payment that
+  fits can proceed.
 
 ## Retention & Summary Rollups
 

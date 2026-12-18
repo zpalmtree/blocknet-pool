@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -108,6 +108,21 @@ struct MissingCompletedPayoutSummary {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BlockedBalances {
+    pub count: usize,
+    pub amount: u64,
+}
+
+impl BlockedBalances {
+    fn record(&mut self, pending: u64) {
+        if pending > 0 {
+            self.count += 1;
+            self.amount = self.amount.saturating_add(pending);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PayoutRuntimeSnapshot {
     #[serde(default)]
     pub payout_interval_seconds: u64,
@@ -141,6 +156,8 @@ pub struct PayoutRuntimeSnapshot {
     pub blocked_address_count: usize,
     #[serde(default)]
     pub blocked_address_amount: u64,
+    #[serde(default)]
+    pub blocked_by_reason: BTreeMap<String, BlockedBalances>,
     #[serde(default)]
     pub queued_recipient_count: usize,
     #[serde(default)]
@@ -1293,8 +1310,6 @@ impl PayoutProcessor {
             let mut runtime = self.runtime.write();
             runtime.continuation_required = false;
             runtime.queued_recipient_count = 0;
-            runtime.blocked_address_count = 0;
-            runtime.blocked_address_amount = 0;
         }
         if !self.cfg.payouts_enabled {
             tracing::warn!("payouts are disabled by config; skipping payout tick");
@@ -1376,13 +1391,11 @@ impl PayoutProcessor {
                 value
             }
         };
-        let max_per_recipient = {
-            let value = atomic_amount_from_coins(self.cfg.payout_max_per_recipient);
-            if value == 0 {
-                None
-            } else {
-                Some(value)
-            }
+        // No single payout may exceed a full sweep's budget, even when
+        // the operator leaves the per-recipient cap unset.
+        let max_per_recipient = match atomic_amount_from_coins(self.cfg.payout_max_per_recipient) {
+            0 => max_total_per_tick,
+            cap => cap.min(max_total_per_tick),
         };
         let expected_address_network = self.expected_payout_address_network();
         let balances = match self.store.get_all_balances() {
@@ -1402,17 +1415,26 @@ impl PayoutProcessor {
             }
         };
         let mut candidates = Vec::with_capacity(balances.len());
+        let mut blocked = BTreeMap::<String, BlockedBalances>::new();
 
         for bal in balances {
             let destination = match self.store.payout_destination(&bal.address) {
                 Ok(destination) => destination,
                 Err(err) => {
+                    blocked
+                        .entry("unresolved_destination".into())
+                        .or_default()
+                        .record(bal.pending);
                     tracing::warn!(account = %bal.address, error = %err, "cannot resolve payout destination");
                     continue;
                 }
             };
             // Shared address balances earned without a memo need operator reconciliation.
             if destination.memo.is_none() && self.cfg.requires_payout_memo(&destination.address) {
+                blocked
+                    .entry("missing_memo".into())
+                    .or_default()
+                    .record(bal.pending);
                 continue;
             }
             let account_minimum = crate::miner_settings::effective_min_payout(
@@ -1430,13 +1452,14 @@ impl PayoutProcessor {
             if let Err(reason) =
                 validate_miner_address_for_network(&destination.address, expected_address_network)
             {
-                if bal.pending > 0 {
-                    let mut runtime = self.runtime.write();
-                    runtime.blocked_address_count += 1;
-                    runtime.blocked_address_amount =
-                        runtime.blocked_address_amount.saturating_add(bal.pending);
-                }
-                if existing_pending.is_some() {
+                blocked
+                    .entry("invalid_address".into())
+                    .or_default()
+                    .record(bal.pending);
+                // Preserve in-flight sends for reconciliation.
+                if existing_pending
+                    .is_some_and(|p| p.send_started_at.is_none() && p.tx_hash.is_none())
+                {
                     if let Err(err) = self.store.cancel_pending_payout(&bal.address) {
                         tracing::warn!(
                             address = %bal.address,
@@ -1454,17 +1477,18 @@ impl PayoutProcessor {
                 continue;
             }
 
-            let desired_pending_amount = max_per_recipient
-                .map(|cap| bal.pending.min(cap))
-                .unwrap_or(bal.pending);
+            let desired_pending_amount = bal.pending.min(max_per_recipient);
 
             let pending = match existing_pending {
-                Some(v) if v.send_started_at.is_some() => v,
+                Some(v) if v.send_started_at.is_some() || v.tx_hash.is_some() => continue,
                 refreshable_pending => {
-                    if bal.pending < account_minimum
-                        || desired_pending_amount == 0
-                        || (destination.memo.is_some() && desired_pending_amount < account_minimum)
-                    {
+                    if desired_pending_amount < account_minimum.max(1) {
+                        if bal.pending >= account_minimum && max_per_recipient < account_minimum {
+                            blocked
+                                .entry("minimum_above_cap".into())
+                                .or_default()
+                                .record(bal.pending);
+                        }
                         if refreshable_pending.is_some() {
                             if let Err(err) = self.store.cancel_pending_payout(&bal.address) {
                                 tracing::warn!(
@@ -1504,11 +1528,7 @@ impl PayoutProcessor {
             }
 
             candidates.push(PayoutCandidate {
-                minimum: if destination.memo.is_some() {
-                    account_minimum
-                } else {
-                    1
-                },
+                minimum: account_minimum.max(1),
                 destination,
                 balance: bal,
                 pending,
@@ -1526,6 +1546,13 @@ impl PayoutProcessor {
 
         {
             let mut runtime = self.runtime.write();
+            // Publish one complete scan, retaining the previous result
+            // while paused or if the wallet or balance lookup failed.
+            runtime.blocked_address_count = blocked.values().map(|b| b.count).sum();
+            runtime.blocked_address_amount = blocked
+                .values()
+                .fold(0u64, |sum, b| sum.saturating_add(b.amount));
+            runtime.blocked_by_reason = blocked;
             runtime.queued_recipient_count = queued.len();
             runtime.continuation_required = !queued.is_empty();
         }
@@ -1635,6 +1662,17 @@ impl PayoutProcessor {
                 break;
             }
 
+            // Preserve the queue order across sweeps. If the remainder
+            // cannot cover the head, try the oldest payout that fits.
+            let total_cap = max_total_per_tick.saturating_sub(sent_total);
+            if queued[0].pending.amount > total_cap {
+                let Some(index) = queued.iter().position(|c| c.pending.amount <= total_cap) else {
+                    operator_cap_reached = true;
+                    break;
+                };
+                queued[..=index].rotate_right(1);
+            }
+
             let current_spendable = sum_output_amounts(&spendable_outputs);
             let oldest_age = payout_wait_age(&queued[0].pending, now);
             safe_spend_budget = compute_safe_spend_budget(
@@ -1655,7 +1693,6 @@ impl PayoutProcessor {
                 .take(target_recipients_per_tx.min(remaining_recipient_cap))
                 .cloned()
                 .collect::<Vec<_>>();
-            let total_cap = max_total_per_tick.saturating_sub(sent_total);
             while total_cap != u64::MAX
                 && batch_candidates.iter().fold(0u64, |acc, candidate| {
                     acc.saturating_add(candidate.pending.amount)
@@ -3888,7 +3925,7 @@ fn is_wallet_liquidity_error(err: &anyhow::Error) -> bool {
 
 /// A solo block pays its finder alone. Solo shares never enter a PPLNS
 /// window, and PPLNS shares never earn from a solo block.
-fn solo_block_credits(block: &DbBlock, reward: u64) -> anyhow::Result<HashMap<String, u64>> {
+pub fn solo_block_credits(block: &DbBlock, reward: u64) -> anyhow::Result<HashMap<String, u64>> {
     if block.finder.trim().is_empty() {
         anyhow::bail!("solo block {} has no finder", block.height);
     }
@@ -4421,6 +4458,157 @@ mod tests {
     }
 
     #[test]
+    fn missing_memo_counts_toward_blocked_balances() {
+        let store = require_test_store!();
+        let cfg = Config {
+            enforce_shared_exchange_memos: true,
+            min_payout_amount: 1.0,
+            ..Config::default()
+        };
+        let shared = cfg.shared_exchange_addresses[0].address.clone();
+        store
+            .update_balance(&Balance {
+                address: shared.clone(),
+                pending: 200_000_000,
+                paid: 0,
+            })
+            .unwrap();
+        let url = spawn_wallet_send_server(
+            &test_address(99),
+            vec![wallet_output("reserve", 0, 2_000_000_000)],
+            MockAdvancedSendPolicy {
+                fee: 1_000,
+                ..Default::default()
+            },
+            32,
+        );
+        let processor = PayoutProcessor::new(
+            cfg,
+            Arc::clone(&store),
+            Arc::new(NodeClient::new(&url, "").unwrap()),
+        );
+        processor.send_payouts();
+        assert!(store.get_pending_payout(&shared).unwrap().is_none());
+        assert_eq!(store.get_balance(&shared).unwrap().pending, 200_000_000);
+        let runtime = processor.runtime_snapshot();
+        assert_eq!(runtime.blocked_address_count, 1);
+        assert_eq!(runtime.blocked_address_amount, 200_000_000);
+        assert_eq!(runtime.blocked_by_reason["missing_memo"].count, 1);
+        assert_eq!(
+            runtime.blocked_by_reason["missing_memo"].amount,
+            200_000_000
+        );
+    }
+
+    #[test]
+    fn liquidity_reduction_honors_an_ordinary_wallet_minimum() {
+        let store = require_test_store!();
+        let miner = test_address(11);
+        store
+            .update_balance(&Balance {
+                address: miner.clone(),
+                pending: 1_200_000_000,
+                paid: 0,
+            })
+            .unwrap();
+        let now = SystemTime::now();
+        assert!(store
+            .claim_miner_settings(&miner, "hash", "203.0.113.1", now)
+            .unwrap());
+        assert!(store
+            .update_miner_settings(
+                &miner,
+                (Some("hash"), "203.0.113.1"),
+                &crate::miner_settings::MinerSettings {
+                    min_payout: Some(1_000_000_000),
+                    ..Default::default()
+                },
+                now
+            )
+            .unwrap());
+        let url = spawn_wallet_send_server(
+            &test_address(99),
+            vec![
+                wallet_output("out1", 0, 500_000_000),
+                wallet_output("out2", 0, 900_000_000),
+            ],
+            MockAdvancedSendPolicy {
+                fee: 1000,
+                ..Default::default()
+            },
+            128,
+        );
+        let processor = PayoutProcessor::new(
+            Config {
+                min_payout_amount: 1.0,
+                ..Default::default()
+            },
+            Arc::clone(&store),
+            Arc::new(NodeClient::new(&url, "").unwrap()),
+        );
+        processor.send_payouts();
+        let p = store.get_pending_payout(&miner).unwrap().unwrap();
+        assert!(p.tx_hash.is_none());
+        assert!(p.send_started_at.is_none());
+        assert_eq!(p.amount, 1_200_000_000);
+        assert_eq!(store.get_balance(&miner).unwrap().pending, 1_200_000_000);
+        assert!(processor.runtime_snapshot().continuation_required);
+    }
+
+    #[test]
+    fn oversized_first_payout_is_capped_and_later_recipients_still_progress() {
+        let store = require_test_store!();
+        for (seed, pending) in [(1, 300_000_000), (2, 100_000_000)] {
+            store
+                .update_balance(&Balance {
+                    address: test_address(seed),
+                    pending,
+                    paid: 0,
+                })
+                .unwrap();
+        }
+        store
+            .create_pending_payout(&test_address(1), 300_000_000)
+            .unwrap();
+        let url = spawn_wallet_send_server(
+            &test_address(99),
+            vec![
+                wallet_output("out1", 0, 500_000_000),
+                wallet_output("out2", 0, 2_000_000_000),
+            ],
+            MockAdvancedSendPolicy {
+                fee: 1000,
+                ..Default::default()
+            },
+            64,
+        );
+        let processor = PayoutProcessor::new(
+            Config {
+                min_payout_amount: 1.0,
+                payout_max_total_per_tick: 2.0,
+                ..Default::default()
+            },
+            Arc::clone(&store),
+            Arc::new(NodeClient::new(&url, "").unwrap()),
+        );
+        processor.send_payouts();
+        let first = store.get_pending_payout(&test_address(1)).unwrap().unwrap();
+        assert_eq!(first.amount, 200_000_000);
+        assert!(first.tx_hash.is_some());
+        assert!(!processor.runtime_snapshot().continuation_required);
+        assert!(store
+            .get_pending_payout(&test_address(2))
+            .unwrap()
+            .unwrap()
+            .tx_hash
+            .is_none());
+        processor.send_payouts();
+        let second = store.get_pending_payout(&test_address(2)).unwrap().unwrap();
+        assert_eq!(second.amount, 100_000_000);
+        assert!(second.tx_hash.is_some());
+    }
+
+    #[test]
     fn a_minimum_chosen_on_my_stats_holds_back_smaller_payouts() {
         let store = require_test_store!();
         for seed in 1..=2 {
@@ -4471,6 +4659,82 @@ mod tests {
             "2 BNT is below the chosen 5 BNT minimum"
         );
         assert!(pending.iter().any(|p| p.address == test_address(2)));
+    }
+
+    #[test]
+    fn sweep_pays_smaller_recipients_around_caps_without_lowering_minimums() {
+        let store = require_test_store!();
+        for (seed, coins) in [(1, 6), (2, 3), (3, 2), (4, 1)] {
+            let address = test_address(seed);
+            let pending = coins * 100_000_000;
+            store
+                .update_balance(&Balance {
+                    address: address.clone(),
+                    pending,
+                    paid: 0,
+                })
+                .unwrap();
+            store.create_pending_payout(&address, pending).unwrap();
+        }
+        let now = SystemTime::now();
+        let first = test_address(1);
+        assert!(store
+            .claim_miner_settings(&first, "hash", "203.0.113.1", now)
+            .unwrap());
+        assert!(store
+            .update_miner_settings(
+                &first,
+                (Some("hash"), "203.0.113.1"),
+                &crate::miner_settings::MinerSettings {
+                    min_payout: Some(500_000_000),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap());
+        let url = spawn_wallet_send_server(
+            &test_address(200),
+            vec![
+                wallet_output("large", 0, 400_000_000),
+                wallet_output("small", 0, 200_000_000),
+                wallet_output("reserve", 0, 1_000_000_000),
+            ],
+            MockAdvancedSendPolicy {
+                fee: 1000,
+                ..Default::default()
+            },
+            64,
+        );
+        let processor = PayoutProcessor::new(
+            Config {
+                min_payout_amount: 1.0,
+                payout_max_total_per_tick: 4.0,
+                ..Default::default()
+            },
+            Arc::clone(&store),
+            Arc::new(NodeClient::new(&url, "").unwrap()),
+        );
+        processor.send_payouts();
+        assert!(store.get_pending_payout(&first).unwrap().is_none());
+        assert_eq!(store.get_balance(&first).unwrap().pending, 600_000_000);
+        // Sending 3 leaves room for 1, skipping the intervening 2.
+        for (seed, amount, sent) in [
+            (2, 300_000_000, true),
+            (3, 200_000_000, false),
+            (4, 100_000_000, true),
+        ] {
+            let p = store
+                .get_pending_payout(&test_address(seed))
+                .unwrap()
+                .unwrap();
+            assert_eq!(p.amount, amount);
+            assert_eq!(p.tx_hash.is_some(), sent);
+        }
+        let runtime = processor.runtime_snapshot();
+        let blocked = &runtime.blocked_by_reason["minimum_above_cap"];
+        assert_eq!((blocked.count, blocked.amount), (1, 600_000_000));
+        assert_eq!(runtime.queued_recipient_count, 1);
+        assert!(!runtime.continuation_required);
     }
 
     #[test]
@@ -4673,6 +4937,10 @@ mod tests {
         let runtime = processor.runtime_snapshot();
         assert_eq!(runtime.blocked_address_count, 1);
         assert_eq!(runtime.blocked_address_amount, 123_456_789);
+        assert_eq!(
+            runtime.blocked_by_reason["invalid_address"].amount,
+            123_456_789
+        );
         assert_eq!(runtime.queued_recipient_count, 0);
         assert!(!runtime.continuation_required);
     }
