@@ -63,6 +63,17 @@ impl Default for Timings {
     }
 }
 
+impl Timings {
+    /// One pass over the sessions present at election, plus time for
+    /// replies and retries. New arrivals must not extend this deadline.
+    fn migration_budget(&self, sessions: usize) -> Duration {
+        let rate = u64::from(self.migrate_per_second.max(1));
+        let pass_secs = (sessions as u64).div_ceil(rate);
+        self.drain_deadline
+            .max(Duration::from_secs(pass_secs.saturating_add(60)))
+    }
+}
+
 /// What the gateway sends a miner's socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MinerOut {
@@ -130,8 +141,9 @@ struct Miner {
     jobs: VecDeque<(String, u64)>,
     /// The same for job IDs handed out in `refill` answers.
     refills: VecDeque<(String, u64)>,
-    /// Since when the miner has had no engine.
-    orphaned_since: Option<Instant>,
+    /// While disconnected, first bounds the wait for a primary and then
+    /// bounds the time to replay this miner's login on that primary.
+    orphan_deadline: Option<Instant>,
     /// When a line from this miner last reached its current engine.
     last_relayed_at: Option<Instant>,
 }
@@ -140,11 +152,20 @@ struct EngineLink {
     tx: mpsc::Sender<Frame>,
     hello: Option<EngineHello>,
     role: Option<GatewayRole>,
+    /// A full channel delayed delivery. A new election supersedes this role.
+    role_pending: bool,
     /// Since when no miner has used this draining engine as current.
     drained_since: Option<Instant>,
     /// Fixed at demotion, so new arrivals cannot extend the handover.
     reconnect_at: Option<Instant>,
     retired: bool,
+}
+
+impl EngineLink {
+    fn set_role(&mut self, role: GatewayRole) {
+        self.role = Some(role);
+        self.role_pending = self.tx.try_send(role_frame(role)).is_err();
+    }
 }
 
 pub struct Gateway {
@@ -181,6 +202,7 @@ impl Gateway {
                         tx,
                         hello: None,
                         role: None,
+                        role_pending: false,
                         drained_since: None,
                         reconnect_at: None,
                         retired: false,
@@ -224,13 +246,13 @@ impl Gateway {
             replay_not_before: None,
             jobs: VecDeque::new(),
             refills: VecDeque::new(),
-            orphaned_since: Some(now),
+            orphan_deadline: Some(now + self.timings.engine_absent_timeout),
             last_relayed_at: None,
         };
         if let Some(primary) = self.primary {
             if open_on(&self.engines, &mut miner, conn, primary) {
                 miner.current = Some(primary);
-                miner.orphaned_since = None;
+                miner.orphan_deadline = None;
             }
         }
         self.miners.insert(conn, miner);
@@ -250,7 +272,10 @@ impl Gateway {
             .and_then(|v| v.get("method"))
             .and_then(Value::as_str);
 
-        if method == Some("login") {
+        // An established session can only switch engines after its cached
+        // login succeeds. A submit (or login retry) must not skip the replay.
+        let login = method == Some("login") && !miner.logged_in;
+        if login {
             miner.last_login = Some(line.clone());
             if let Some(id) = id {
                 miner.pending_logins.push_back((id, line.clone()));
@@ -259,11 +284,11 @@ impl Gateway {
                 }
             }
         }
-        if miner.current.is_none() {
+        if login && !miner.login_held && miner.current.is_none() {
             if let Some(primary) = self.primary {
                 if open_on(&self.engines, miner, conn, primary) {
                     miner.current = Some(primary);
-                    miner.orphaned_since = None;
+                    miner.orphan_deadline = None;
                 }
             }
         }
@@ -301,10 +326,7 @@ impl Gateway {
             miner.last_relayed_at = Some(now);
         }
         if !delivered {
-            if miner.current.is_none() && miner.orphaned_since.is_none() {
-                miner.orphaned_since = Some(now);
-            }
-            if method == Some("login") && miner.current.is_none() {
+            if login && miner.current.is_none() {
                 // An engine is starting (deploy or restart): answer the login
                 // late rather than refuse it, which some miners treat as a
                 // reason to back off or fail over.
@@ -452,7 +474,7 @@ impl Gateway {
                 } else {
                     self.metrics.migrations.fetch_add(1, Ordering::Relaxed);
                     miner.current = Some(engine);
-                    miner.orphaned_since = None;
+                    miner.orphan_deadline = None;
                     miner.logged_in = true;
                 }
             }
@@ -534,6 +556,7 @@ impl Gateway {
         } else {
             tracing::warn!(engine, "engine disconnected");
         }
+        let replay_deadline = now + self.timings.migration_budget(self.miners.len());
         for miner in self.miners.values_mut() {
             miner.opened.remove(&engine);
             miner.jobs.retain(|(_, issuer)| *issuer != engine);
@@ -546,11 +569,14 @@ impl Gateway {
             }
             if miner.current == Some(engine) {
                 miner.current = None;
-                miner.orphaned_since = Some(now);
+                // If a draining engine died, the primary is already available.
+                miner.orphan_deadline = Some(replay_deadline);
+                if !miner.logged_in && !miner.pending_logins.is_empty() {
+                    miner.login_held = true;
+                }
             }
         }
         if self.primary == Some(engine) {
-            self.primary = None;
             self.elect_primary(now);
         }
     }
@@ -567,30 +593,32 @@ impl Gateway {
             .filter_map(|(id, link)| link.hello.as_ref().map(|hello| (hello.started_at_ms, *id)))
             .max()
             .map(|(_, id)| id);
+        let replay_deadline = now + self.timings.migration_budget(self.miners.len());
+        if newest != self.primary {
+            let deadline = match newest {
+                Some(_) => replay_deadline,
+                None => now + self.timings.engine_absent_timeout,
+            };
+            for miner in self.miners.values_mut().filter(|m| m.current.is_none()) {
+                miner.orphan_deadline = Some(deadline);
+            }
+        }
         for (id, link) in self.engines.iter_mut() {
             if link.hello.is_none() || link.retired || Some(*id) == newest {
                 continue;
             }
             if link.role != Some(GatewayRole::Draining) {
-                link.role = Some(GatewayRole::Draining);
-                // Budget one pass through the login queue at the replay rate,
-                // plus a minute for late replies and retries. A fixed three
-                // minutes would cut off healthy logins beyond 36,000 sessions.
-                let rate = u64::from(self.timings.migrate_per_second.max(1));
-                let pass_secs = (self.miners.len() as u64).div_ceil(rate);
-                let budget = Duration::from_secs(pass_secs + 60);
-                link.reconnect_at = Some(now + self.timings.drain_deadline.max(budget));
-                let _ = link.tx.try_send(role_frame(GatewayRole::Draining));
+                link.set_role(GatewayRole::Draining);
+                link.reconnect_at = Some(replay_deadline);
                 tracing::info!(engine = id, "engine draining");
             }
         }
         if let Some(newest) = newest {
             if let Some(link) = self.engines.get_mut(&newest) {
                 if link.role != Some(GatewayRole::Primary) {
-                    link.role = Some(GatewayRole::Primary);
+                    link.set_role(GatewayRole::Primary);
                     link.drained_since = None;
                     link.reconnect_at = None;
-                    let _ = link.tx.try_send(role_frame(GatewayRole::Primary));
                     tracing::info!(engine = newest, "engine primary");
                 }
             }
@@ -599,6 +627,11 @@ impl Gateway {
     }
 
     fn tick(&mut self, now: Instant) {
+        for link in self.engines.values_mut() {
+            if link.role_pending && !link.retired {
+                link.set_role(link.role.expect("pending role"));
+            }
+        }
         self.expire(now);
         self.migrate(now);
         self.retire_drained(now);
@@ -623,9 +656,9 @@ impl Gateway {
             }
             let login_expired = miner.last_login.is_none()
                 && now.duration_since(miner.connected_at) >= self.timings.login_timeout;
-            let orphan_expired = miner.orphaned_since.is_some_and(|since| {
-                now.duration_since(since) >= self.timings.engine_absent_timeout
-            });
+            let orphan_expired = miner
+                .orphan_deadline
+                .is_some_and(|deadline| now >= deadline);
             if login_expired || orphan_expired {
                 closing.push(*conn);
             }
@@ -666,7 +699,7 @@ impl Gateway {
                 }
                 miner.login_held = false;
                 miner.current = Some(primary);
-                miner.orphaned_since = None;
+                miner.orphan_deadline = None;
                 self.migrate_credit -= 1.0;
                 continue;
             }
@@ -756,13 +789,18 @@ impl Gateway {
                 miner.refills.retain(|(_, issuer)| *issuer != engine);
             }
             if let Some(link) = self.engines.get_mut(&engine) {
-                link.retired = true;
-                let _ = link
+                // The last closes can fill the channel. Keep the engine
+                // draining so the next tick retries retirement.
+                if link
                     .tx
-                    .try_send(Frame::new(FrameKind::Retire, 0, Vec::new()));
+                    .try_send(Frame::new(FrameKind::Retire, 0, Vec::new()))
+                    .is_ok()
+                {
+                    link.retired = true;
+                    self.metrics.retires.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(engine, "engine retirement requested");
+                }
             }
-            self.metrics.retires.fetch_add(1, Ordering::Relaxed);
-            tracing::info!(engine, "engine retired");
         }
     }
 
@@ -1195,6 +1233,144 @@ mod tests {
         let miner = Harness::miner_ref(7);
         h.miner_says(&miner, &submit_line(9, "old-job"));
         assert_eq!(b.expect(FrameKind::Line, 7), submit_line(9, "old-job"));
+    }
+
+    #[test]
+    fn submissions_wait_for_the_replayed_login_to_succeed() {
+        let mut h = Harness::new();
+        let mut a = h.engine(1, 100);
+        let mut miner = h.logged_in_miner(7, &mut a, "j1");
+        h.handle(Event::EngineClosed { engine: 1 });
+        let mut b = h.engine(2, 200);
+        h.miner_says(&miner, &submit_line(2, "j1"));
+        let busy: Value = serde_json::from_str(&miner.line()).unwrap();
+        assert_eq!(busy["error"], BUSY_ERROR);
+        b.assert_quiet();
+
+        h.advance(Duration::from_millis(100));
+        b.expect(FrameKind::Open, 7);
+        let first: Value = serde_json::from_str(&b.expect(FrameKind::Line, 7)).unwrap();
+        assert_eq!(first["method"], "login");
+        assert_eq!(first["id"], REPLAY_LOGIN_REQUEST_ID);
+        h.miner_says(&miner, &submit_line(3, "j1"));
+        let busy: Value = serde_json::from_str(&miner.line()).unwrap();
+        assert_eq!(busy["error"], BUSY_ERROR);
+        b.assert_quiet();
+        h.engine_says(
+            &b,
+            7,
+            &format!(r#"{{"id":{REPLAY_LOGIN_REQUEST_ID},"result":{{}}}}"#),
+        );
+        h.miner_says(&miner, &submit_line(4, "j2"));
+        assert_eq!(b.expect(FrameKind::Line, 7), submit_line(4, "j2"));
+    }
+
+    #[test]
+    fn returning_primary_gets_a_fresh_replay_deadline() {
+        let mut h = Harness::new();
+        let mut a = h.engine(1, 100);
+        let _miners: Vec<_> = (1..=50)
+            .map(|i| h.logged_in_miner(i, &mut a, "j1"))
+            .collect();
+        h.handle(Event::EngineClosed { engine: 1 });
+        // The primary returns just before the deadline and accepts every replay.
+        h.now += Duration::from_millis(119_850);
+        let mut b = h.engine(2, 200);
+        for _ in 0..3 {
+            h.advance(Duration::from_millis(100));
+            while let Some(frame) = b.next() {
+                if frame.kind == FrameKind::Line {
+                    h.engine_says(
+                        &b,
+                        frame.conn,
+                        &format!(r#"{{"id":{REPLAY_LOGIN_REQUEST_ID},"result":{{}}}}"#),
+                    );
+                }
+            }
+        }
+        assert_eq!(h.gateway.miners.len(), 50);
+        assert_eq!(h.metrics.migrations.load(Ordering::Relaxed), 50);
+    }
+
+    #[test]
+    fn orphan_replay_budget_scales_with_sessions_and_expires() {
+        let mut h = Harness::new();
+        assert_eq!(
+            h.gateway.timings.migration_budget(53_000),
+            Duration::from_secs(325)
+        );
+        h.gateway.timings.migrate_per_second = 1;
+        let mut a = h.engine(1, 100);
+        let _miners: Vec<_> = (1..=200)
+            .map(|conn| h.logged_in_miner(conn, &mut a, "j"))
+            .collect();
+        h.handle(Event::EngineClosed { engine: 1 });
+        let _b = h.engine(2, 200);
+        h.advance(Duration::from_secs(259));
+        assert_eq!(h.gateway.miners.len(), 200);
+        h.advance(Duration::from_secs(1));
+        assert!(h.gateway.miners.is_empty());
+    }
+
+    #[test]
+    fn role_changes_retry_when_the_engine_channel_was_full() {
+        let mut h = Harness::new();
+        let _a = h.engine(1, 100);
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Frame::new(FrameKind::Close, 7, Vec::new()))
+            .unwrap();
+        h.gateway.engines.get_mut(&1).unwrap().tx = tx;
+        let _b = h.engine(2, 200);
+        assert_eq!(rx.try_recv().unwrap().kind, FrameKind::Close);
+        h.advance(Duration::from_millis(100));
+        assert_eq!(rx.try_recv().unwrap().payload_str().unwrap(), "draining");
+        h.advance(Duration::from_millis(100));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn initial_login_survives_engine_loss_before_the_reply() {
+        let mut h = Harness::new();
+        let mut a = h.engine(1, 100);
+        let mut miner = h.miner(7);
+        h.miner_says(&miner, LOGIN);
+        a.expect(FrameKind::Open, 7);
+        assert_eq!(a.expect(FrameKind::Line, 7), LOGIN);
+        h.handle(Event::EngineClosed { engine: 1 });
+        let mut b = h.engine(2, 200);
+        h.advance(Duration::from_millis(100));
+        b.expect(FrameKind::Open, 7);
+        assert_eq!(b.expect(FrameKind::Line, 7), LOGIN);
+        h.engine_says(&b, 7, r#"{"id":1,"result":{}}"#);
+        assert_eq!(miner.line(), r#"{"id":1,"result":{}}"#);
+        assert!(h.gateway.miners[&7].logged_in);
+    }
+
+    #[test]
+    fn retirement_retries_after_the_last_close_fills_the_channel() {
+        let mut h = Harness::new();
+        let mut a = h.engine(1, 100);
+        let miner = h.logged_in_miner(7, &mut a, "j1");
+        let b = h.engine(2, 200);
+        h.advance(Duration::from_millis(100));
+        h.engine_says(
+            &b,
+            miner.conn,
+            &format!(r#"{{"id":{REPLAY_LOGIN_REQUEST_ID},"result":{{}}}}"#),
+        );
+        h.advance(Duration::from_millis(100));
+        // Leave one free slot for the final session close and retirement.
+        let (tx, mut rx) = mpsc::channel(1);
+        h.gateway.engines.get_mut(&1).unwrap().tx = tx;
+        h.advance(Duration::from_secs(31));
+        assert_eq!(rx.try_recv().unwrap().kind, FrameKind::Close);
+        assert_eq!(h.metrics.retires.load(Ordering::Relaxed), 0);
+        assert!(!h.gateway.engines[&1].retired);
+        h.advance(Duration::from_millis(100));
+        assert_eq!(rx.try_recv().unwrap().kind, FrameKind::Retire);
+        h.advance(Duration::from_millis(100));
+        assert_eq!(h.metrics.retires.load(Ordering::Relaxed), 1);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

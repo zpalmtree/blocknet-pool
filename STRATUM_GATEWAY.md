@@ -77,6 +77,9 @@ and a gateway restart.
    engine at the deadline must reconnect.
 5. Once every miner has moved and the stale-share grace has passed, the
    gateway closes the old engine's virtual connections and sends `Retire`.
+   If the engine queue fills, the gateway retries the latest role change
+   or retirement on the next tick. It counts a retirement once the queue
+   accepts `Retire`.
    The old engine exits with status 0 and its unit stops.
 
 Payout sweeps are already serialized across processes by a Postgres
@@ -88,8 +91,13 @@ another instance's outbox only if it can take that lock (the owner is gone).
 
 If an engine disappears without a successor, the gateway keeps miners
 connected and answers their requests with `server busy, retry` (seine
-retries). When an engine connects, miners are migrated as above. Miners
-are disconnected only if no engine appears within `engine_absent_timeout`.
+retries). If no engine appears within `engine_absent_timeout`, miners
+must reconnect. When a primary becomes available, a separate replay
+deadline starts using the same session count and rate calculation as a
+handover. A returning miner must complete login replay before the new
+engine receives its submissions. A login still awaiting its first reply
+is forwarded with the original request ID. Sessions that fail to recover
+before the replay deadline must reconnect.
 
 ## Gateway upgrades
 
