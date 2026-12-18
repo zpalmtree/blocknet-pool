@@ -329,8 +329,26 @@ verify_deploy_binaries() {
   fi
 }
 
+# A partial deploy cannot assign its revision to binaries it did not build.
+# Carry a previous build forward only when its on-disk hash still matches.
+write_binary_info() {
+  local name="$1" hash="$2" selected="$3" previous="$4"
+  local revision=unknown
+  if [[ "$selected" == 1 && "$skip_build" == 0 ]]; then
+    revision="$source_revision"
+    if [[ "$source_dirty" == 1 ]]; then revision+="-dirty"; fi
+  elif [[ "$hash" != __missing__ ]] && grep -Fxq "${name}_hash=$hash" <<<"$previous"; then
+    local recorded
+    recorded="$(sed -n "s/^${name}_revision=//p" <<<"$previous")"
+    if [[ "$recorded" =~ ^[0-9a-f]{40}(-dirty)?$ ]]; then revision="$recorded"; fi
+  fi
+  echo "${name}_hash=$hash"
+  echo "${name}_revision=$revision"
+}
+
 write_remote_deploy_info() {
-  local tmp
+  local tmp previous
+  previous="$(ssh "$host" "if test -r '$remote_deploy_info'; then cat '$remote_deploy_info'; fi")"
   tmp="$(mktemp)"
   {
     echo "revision=${source_revision}"
@@ -343,10 +361,11 @@ write_remote_deploy_info() {
     else
       echo "build_mode=local"
     fi
-    echo "api_hash=${after_api_hash}"
-    echo "stratum_hash=${after_stratum_hash}"
-    echo "monitor_hash=${after_monitor_hash}"
-    echo "recovery_hash=${after_recovery_hash}"
+    write_binary_info api "$after_api_hash" "$deploy_api" "$previous"
+    write_binary_info stratum "$after_stratum_hash" "$deploy_stratum" "$previous"
+    write_binary_info gateway "$after_gateway_hash" "$deploy_stratum" "$previous"
+    write_binary_info monitor "$after_monitor_hash" "$deploy_monitor" "$previous"
+    write_binary_info recovery "$after_recovery_hash" "$deploy_recovery" "$previous"
   } >"${tmp}"
   scp "${tmp}" "${host}:${remote_deploy_info}"
   rm -f "${tmp}"
@@ -417,6 +436,7 @@ rsync "${source_rsync_args[@]}" \
   --exclude='target' \
   --exclude='frontend/node_modules' \
   --exclude='frontend/dist' \
+  --exclude='/deploy-info.txt' \
   --exclude='pool.db' \
   --exclude='data' \
   --exclude='.env' \

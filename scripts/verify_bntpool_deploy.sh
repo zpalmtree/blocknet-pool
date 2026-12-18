@@ -12,7 +12,7 @@ Environment overrides:
   BNTPOOL_HOST             SSH host alias (default: bntpool)
   BNTPOOL_REMOTE_DIR       Remote pool directory (default: /opt/blocknet/blocknet-pool)
   BNTPOOL_API_SERVICE      Systemd API service name (default: blocknet-pool-api.service)
-  BNTPOOL_STRATUM_SERVICE  Systemd Stratum service name (default: blocknet-pool-stratum.service)
+  BNTPOOL_STRATUM_SERVICE  Systemd Stratum service name (default: detect gateway engine or standalone)
   BNTPOOL_MONITOR_SERVICE  Systemd monitor service name (default: blocknet-pool-monitor.service)
   BNTPOOL_RECOVERY_SERVICE Systemd recovery service name (default: blocknet-pool-recoveryd.service)
   BNTPOOL_RECOVERY_SOCKET  Systemd recovery socket name (default: blocknet-pool-recoveryd.socket)
@@ -33,7 +33,7 @@ filter_logs="sed -E 's#postgres(ql)?://[^[:space:]]+#<redacted-postgres-url>#Ig'
 host="${BNTPOOL_HOST:-bntpool}"
 remote_dir="${BNTPOOL_REMOTE_DIR:-/opt/blocknet/blocknet-pool}"
 api_service="${BNTPOOL_API_SERVICE:-blocknet-pool-api.service}"
-stratum_service="${BNTPOOL_STRATUM_SERVICE:-blocknet-pool-stratum.service}"
+stratum_service="${BNTPOOL_STRATUM_SERVICE:-}"
 monitor_service="${BNTPOOL_MONITOR_SERVICE:-blocknet-pool-monitor.service}"
 recovery_service="${BNTPOOL_RECOVERY_SERVICE:-blocknet-pool-recoveryd.service}"
 recovery_socket="${BNTPOOL_RECOVERY_SOCKET:-blocknet-pool-recoveryd.socket}"
@@ -66,8 +66,24 @@ ssh "${host}" "set -euo pipefail; \
   ready_attempts='${ready_attempts}'; \
   echo '==> deploy metadata'; \
   if [[ -f \"\${remote_dir}/deploy-info.txt\" ]]; then cat \"\${remote_dir}/deploy-info.txt\"; else echo 'deploy-info.txt missing'; fi; \
+  gateway=blocknet-pool-gateway.service; \
+  gateway_units=(); \
+  gateway_bins=(); \
+  if systemctl is-active --quiet \"\$gateway\" || systemctl is-enabled --quiet \"\$gateway\"; then \
+    gateway_units=(\"\$gateway\"); \
+    gateway_bins=(blocknet-pool-gateway); \
+    if [[ -z \"\$stratum_service\" ]]; then \
+      for slot in a b; do \
+        unit=\"blocknet-pool-stratum@\$slot.service\"; \
+        if systemctl is-active --quiet \"\$unit\"; then stratum_service=\"\$unit\"; break; fi; \
+      done; \
+      [[ -n \"\$stratum_service\" ]] || { echo 'no active Stratum engine' >&2; exit 1; }; \
+    fi; \
+  fi; \
+  stratum_service=\"\${stratum_service:-blocknet-pool-stratum.service}\"; \
+  services=(\"\$api_service\" \"\$stratum_service\" \"\$monitor_service\" \"\${gateway_units[@]}\"); \
   echo '==> service active checks'; \
-  for svc in \"\${api_service}\" \"\${stratum_service}\" \"\${monitor_service}\"; do \
+  for svc in \"\${services[@]}\"; do \
     systemctl is-active --quiet \"\${svc}\" || { sudo systemctl status \"\${svc}\" --no-pager -l | ${filter_logs} || true; exit 1; }; \
     echo \"active	\${svc}\"; \
   done; \
@@ -80,12 +96,12 @@ ssh "${host}" "set -euo pipefail; \
     exit 1; \
   fi; \
   echo '==> service state'; \
-  for svc in \"\${api_service}\" \"\${stratum_service}\" \"\${monitor_service}\" \"\${recovery_service}\" \"\${recovery_socket}\"; do \
+  for svc in \"\${services[@]}\" \"\${recovery_service}\" \"\${recovery_socket}\"; do \
     echo \"service	\${svc}\"; \
     systemctl show \"\${svc}\" --property=ActiveState,SubState,Result,ExecMainStartTimestamp,ExecMainPID,NRestarts --no-pager || true; \
   done; \
   echo '==> binary architecture'; \
-  for bin in blocknet-pool-api blocknet-pool-stratum blocknet-pool-monitor blocknet-pool-recoveryd; do \
+  for bin in blocknet-pool-api blocknet-pool-stratum blocknet-pool-monitor blocknet-pool-recoveryd \"\${gateway_bins[@]}\"; do \
     path=\"\${remote_dir}/target/release/\${bin}\"; \
     test -x \"\${path}\"; \
     desc=\$(file -b \"\${path}\"); \
@@ -93,6 +109,31 @@ ssh "${host}" "set -euo pipefail; \
       *'ELF 64-bit'*'x86-64'*) hash=\$(sha256sum \"\${path}\" | cut -d ' ' -f 1); printf 'binary	%s	%s	%s\n' \"\${bin}\" \"\${hash}\" \"\${desc}\" ;; \
       *) echo \"\${bin} has incompatible binary format: \${desc}\" >&2; exit 1 ;; \
     esac; \
+    name=\${bin#blocknet-pool-}; \
+    case \"\$bin\" in \
+      blocknet-pool-api) svc=\"\$api_service\" ;; \
+      blocknet-pool-stratum) svc=\"\$stratum_service\" ;; \
+      blocknet-pool-monitor) svc=\"\$monitor_service\" ;; \
+      blocknet-pool-recoveryd) name=recovery; svc=\"\$recovery_service\" ;; \
+      blocknet-pool-gateway) svc=\"\$gateway\" ;; \
+    esac; \
+    pid=\$(systemctl show -p MainPID --value \"\$svc\"); \
+    if [[ \"\$pid\" =~ ^[1-9][0-9]*\$ ]]; then \
+      if running=\$(sudo -n sha256sum \"/proc/\$pid/exe\" | cut -d ' ' -f 1); then \
+        revision=unknown; \
+        info=\"\$remote_dir/deploy-info.txt\"; \
+        if [[ -r \"\$info\" ]] && grep -Fxq \"\${name}_hash=\$running\" \"\$info\"; then \
+          recorded=\$(sed -n \"s/^\${name}_revision=//p\" \"\$info\"); \
+          if [[ \"\$recorded\" =~ ^[0-9a-f]{40}(-dirty)?\$ ]]; then revision=\$recorded; fi; \
+        fi; \
+        echo \"running \$svc pid=\$pid sha256=\$running revision=\$revision\"; \
+        if [[ \"\$running\" != \"\$hash\" ]]; then \
+          echo \"warning: \$svc is running a different binary from the build on disk\" >&2; \
+        fi; \
+      else \
+        echo \"warning: could not verify the running binary for \$svc\" >&2; \
+      fi; \
+    fi; \
   done; \
   echo '==> API readiness'; \
   api_ready=0; \
@@ -169,7 +210,7 @@ PY
   done; \
   if [[ \"\${status_ok}\" != \"1\" ]]; then exit 1; fi; \
   echo '==> warning logs'; \
-  for svc in \"\${api_service}\" \"\${stratum_service}\" \"\${monitor_service}\" \"\${recovery_service}\"; do \
+  for svc in \"\${services[@]}\" \"\${recovery_service}\"; do \
     echo \"warnings	\${svc}\"; \
     sudo journalctl -u \"\${svc}\" --since \"\${since}\" -p warning --no-pager -n 80 | ${filter_logs} || true; \
   done"

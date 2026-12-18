@@ -96,11 +96,13 @@ What it does:
 - rsyncs pool source to `bntpool:/opt/blocknet/blocknet-pool`
 - uploads locally built binaries, or uses host-built binaries when `BNTPOOL_REMOTE_BUILD=1`
 - verifies deployed binary architecture before restarting services
-- writes `/opt/blocknet/blocknet-pool/deploy-info.txt`
-- restarts only the changed service(s):
-  - `blocknet-pool-api.service`
-  - `blocknet-pool-stratum.service`
-  - `blocknet-pool-monitor.service`
+- records the on-disk hash and build revision for each binary, including the
+  gateway, in `/opt/blocknet/blocknet-pool/deploy-info.txt`. A partial deploy
+  preserves a previous revision only when its binary hash still matches.
+  Unverified revisions appear as `unknown`.
+- restarts changed API, monitor, recovery and standalone Stratum services
+- on gateway hosts, hands miners over to the new Stratum engine and keeps the
+  gateway running unless `--restart-gateway` is requested
 - frontend-only changes still restart `blocknet-pool-api.service` because the UI bundle is embedded into that binary
 - tails recent logs and runs `scripts/verify_bntpool_deploy.sh`
 
@@ -115,6 +117,13 @@ Run the production smoke verifier without deploying:
 ```bash
 ./scripts/verify_bntpool_deploy.sh
 ```
+
+The verifier detects the active Stratum engine on gateway hosts and compares
+each running executable's SHA-256 with the binary on disk. It reports a
+running revision only when the recorded hash matches the process. A mismatch
+can be expected when a gateway upgrade is staged for a later maintenance window.
+See [Stratum gateway upgrades](STRATUM_GATEWAY.md#gateway-upgrades) before
+restarting the gateway.
 
 ## Monitoring Stack
 
