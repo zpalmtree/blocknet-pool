@@ -32,6 +32,7 @@ pool-recovery = { path = "../../crates/pool-recovery" }
 pool-runtime = { path = "../../crates/pool-runtime" }
 
 [dev-dependencies]
+pool-runtime = { path = "../../crates/pool-runtime", features = ["test-store"] }
 bs58.workspace = true
 curve25519-dalek.workspace = true
 sha3.workspace = true

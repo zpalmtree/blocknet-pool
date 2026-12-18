@@ -1895,14 +1895,13 @@ mod tests {
 
     #[tokio::test]
     async fn sessions_outlast_restarts_until_sign_out_or_idle() {
-        let Ok(url) = std::env::var("BLOCKNET_POOL_TEST_POSTGRES_URL") else {
+        let Some(store) = tokio::task::spawn_blocking(PoolStore::test_store)
+            .await
+            .unwrap()
+        else {
             eprintln!("skipping postgres test: set BLOCKNET_POOL_TEST_POSTGRES_URL");
             return;
         };
-        let store = tokio::task::spawn_blocking(move || PoolStore::open(&url, 2))
-            .await
-            .unwrap()
-            .expect("open test store");
         let service = |store: &Arc<PoolStore>| {
             Arc::new(MinerSettingsService::new(
                 Arc::clone(store),
@@ -1987,14 +1986,13 @@ mod tests {
 
     #[tokio::test]
     async fn claim_unlock_save_and_take_back_over_http() {
-        let Ok(url) = std::env::var("BLOCKNET_POOL_TEST_POSTGRES_URL") else {
+        let Some(store) = tokio::task::spawn_blocking(PoolStore::test_store)
+            .await
+            .unwrap()
+        else {
             eprintln!("skipping postgres test: set BLOCKNET_POOL_TEST_POSTGRES_URL");
             return;
         };
-        let store = tokio::task::spawn_blocking(move || PoolStore::open(&url, 2))
-            .await
-            .unwrap()
-            .expect("open test store");
         let runtime = RuntimeConfig {
             min_payout_amount: 1.0,
             ..Default::default()
@@ -2191,14 +2189,13 @@ mod tests {
     async fn alert_emails_confirm_then_report_stopped_and_returning_rigs() {
         use crate::alert_mail::{AlertsConfig, MemoryMailer};
         use crate::alerts::{run_cycle, AlertService, WorkerContext};
-        let Ok(url) = std::env::var("BLOCKNET_POOL_TEST_POSTGRES_URL") else {
+        let Some(store) = tokio::task::spawn_blocking(PoolStore::test_store)
+            .await
+            .unwrap()
+        else {
             eprintln!("skipping postgres test: set BLOCKNET_POOL_TEST_POSTGRES_URL");
             return;
         };
-        let store = tokio::task::spawn_blocking(move || PoolStore::open(&url, 2))
-            .await
-            .unwrap()
-            .expect("open test store");
         let mailer = Arc::new(MemoryMailer::default());
         let chat = Arc::new(crate::alert_chat::MemoryChat::default());
         let alerts = Arc::new(AlertService {
@@ -2455,14 +2452,13 @@ mod tests {
     async fn chat_alerts_private_stats_and_starting_difficulty() {
         use crate::alert_mail::{AlertsConfig, MemoryMailer};
         use crate::alerts::{run_cycle, AlertService, WorkerContext};
-        let Ok(url) = std::env::var("BLOCKNET_POOL_TEST_POSTGRES_URL") else {
+        let Some(store) = tokio::task::spawn_blocking(PoolStore::test_store)
+            .await
+            .unwrap()
+        else {
             eprintln!("skipping postgres test: set BLOCKNET_POOL_TEST_POSTGRES_URL");
             return;
         };
-        let store = tokio::task::spawn_blocking(move || PoolStore::open(&url, 2))
-            .await
-            .unwrap()
-            .expect("open test store");
         let mailer = Arc::new(MemoryMailer::default());
         let chat = Arc::new(crate::alert_chat::MemoryChat::default());
         let alerts = Arc::new(AlertService {

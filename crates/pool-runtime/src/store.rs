@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-store"))]
 use anyhow::Context;
 use anyhow::{anyhow, Result};
 use tracing::warn;
@@ -151,8 +151,8 @@ impl Deref for PoolStore {
 }
 
 impl PoolStore {
-    #[cfg(test)]
-    pub(crate) const TEST_POSTGRES_URL_ENV: &'static str = "BLOCKNET_POOL_TEST_POSTGRES_URL";
+    #[cfg(any(test, feature = "test-store"))]
+    pub const TEST_POSTGRES_URL_ENV: &'static str = "BLOCKNET_POOL_TEST_POSTGRES_URL";
 
     pub fn open(database_url: &str, pool_size: i32) -> Result<Arc<Self>> {
         let database_url = database_url.trim();
@@ -321,8 +321,10 @@ impl PoolStore {
         result
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_store() -> Option<Arc<Self>> {
+    /// Each caller gets an isolated schema. A configured but unavailable
+    /// database is a test failure, not a skipped test.
+    #[cfg(any(test, feature = "test-store"))]
+    pub fn test_store() -> Option<Arc<Self>> {
         let url = std::env::var(Self::TEST_POSTGRES_URL_ENV)
             .ok()
             .map(|value| value.trim().to_string())
@@ -333,7 +335,7 @@ impl PoolStore {
             rand::random::<u64>()
         );
         let mut conn = postgres::Client::connect(&url, postgres::NoTls)
-            .with_context(|| format!("connect postgres {url} (create test schema)"))
+            .context("connect postgres to create test schema")
             .expect("connect postgres test admin client");
         conn.batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
             .with_context(|| format!("create postgres test schema {schema}"))

@@ -49,7 +49,7 @@ use pool_runtime::jobs::JobManager;
 use pool_runtime::node::{NodeClient, WalletBalance};
 use pool_runtime::payout::{
     count_policy_provisional_credit, is_share_payout_eligible, recover_share_window_by_replay,
-    reward_window_end, CountPayoutRule, PayoutTrustPolicy,
+    reward_window_end, solo_block_credits, CountPayoutRule, PayoutTrustPolicy,
 };
 use pool_runtime::pgdb::{
     with_statement_timeout, BalanceSourceSummary, ConfirmedPayoutImportRecipient,
@@ -1528,7 +1528,7 @@ enum RewardParticipantStatus {
     RecordedOnly,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RewardModeComputation {
     weights: HashMap<String, u64>,
     credits: HashMap<String, u64>,
@@ -4089,8 +4089,20 @@ fn build_block_reward_breakdown(
     let distributable_reward = block.reward.saturating_sub(fee_amount);
     let provisional_delay = config.runtime.provisional_share_delay_duration();
 
-    let (recorded_stats_by_address, share_window) =
-        load_block_reward_window(store, config, &block, now, provisional_delay)?;
+    // A solo win has one claimant and no pooled share window. Keep the
+    // ledger lookup below independent so recorded discrepancies remain visible.
+    let (recorded_stats_by_address, share_window) = if block.solo {
+        (
+            HashMap::new(),
+            RewardWindowSummary {
+                label: "Solo".into(),
+                share_count: 0,
+                participant_count: 1,
+            },
+        )
+    } else {
+        load_block_reward_window(store, config, &block, now, provisional_delay)?
+    };
 
     let mut risky_by_address = HashMap::<String, bool>::new();
     let mut addresses_for_risk = recorded_stats_by_address
@@ -4131,17 +4143,28 @@ fn build_block_reward_breakdown(
     };
     let mut display_stats_by_address = recorded_stats_by_address.clone();
 
-    let mut preview_mode = compute_reward_mode(
-        preview_trust_policy,
-        &reward_context,
-        &display_stats_by_address,
-    )?;
-
-    let mut payout_mode = compute_reward_mode(
-        payout_trust_policy,
-        &reward_context,
-        &display_stats_by_address,
-    )?;
+    let (mut preview_mode, mut payout_mode) = if block.solo {
+        let solo = RewardModeComputation {
+            weights: HashMap::from([(block.finder.clone(), 1)]),
+            total_weight: 1,
+            credits: solo_block_credits(&block, distributable_reward)?,
+            statuses: HashMap::from([(block.finder.clone(), RewardParticipantStatus::Included)]),
+        };
+        (solo.clone(), solo)
+    } else {
+        (
+            compute_reward_mode(
+                preview_trust_policy,
+                &reward_context,
+                &display_stats_by_address,
+            )?,
+            compute_reward_mode(
+                payout_trust_policy,
+                &reward_context,
+                &display_stats_by_address,
+            )?,
+        )
+    };
     if share_window.share_count > 0 && payout_mode.total_weight == 0 {
         // Preserve explicit replay recovery for zero-weight windows. Ordinary
         // breakdowns use summaries; replay alone needs the original share rows.
@@ -7246,7 +7269,6 @@ mod tests {
     }
 
     use std::collections::{BTreeMap, HashMap};
-    use std::env;
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -7303,27 +7325,14 @@ mod tests {
         HASHRATE_WINDOW, LIVE_RUNTIME_SNAPSHOT_META_KEY,
     };
 
-    const TEST_POSTGRES_URL_ENV: &str = "BLOCKNET_POOL_TEST_POSTGRES_URL";
-
-    fn test_store() -> Option<Arc<PoolStore>> {
-        let url = env::var(TEST_POSTGRES_URL_ENV).ok()?;
-        match PoolStore::open(&url, 2) {
-            Ok(store) => Some(store),
-            Err(err) => {
-                eprintln!("skipping postgres test: failed to connect to test database: {err}");
-                None
-            }
-        }
-    }
-
     macro_rules! require_test_store {
         () => {
-            match test_store() {
+            match PoolStore::test_store() {
                 Some(store) => store,
                 None => {
                     eprintln!(
                         "skipping postgres test: set {} to run postgres integration checks",
-                        TEST_POSTGRES_URL_ENV
+                        PoolStore::TEST_POSTGRES_URL_ENV
                     );
                     return;
                 }
@@ -7588,7 +7597,10 @@ mod tests {
     }
 
     fn test_api_state(store: Arc<PoolStore>) -> ApiState {
-        let cfg = Config::default();
+        test_api_state_with_config(store, Config::default())
+    }
+
+    fn test_api_state_with_config(store: Arc<PoolStore>, cfg: Config) -> ApiState {
         let node =
             Arc::new(NodeClient::new("http://127.0.0.1:1", "").expect("build test node client"));
         let jobs = JobManager::new(Arc::clone(&node), cfg.runtime.clone());
@@ -7598,8 +7610,9 @@ mod tests {
     #[test]
     fn exchange_rollout_default_preserves_address_lookup_and_ui_contract() {
         let store = require_test_store!();
-        let mut state = test_api_state(store);
-        state.config.runtime.min_payout_amount = 1.0;
+        let mut cfg = Config::default();
+        cfg.runtime.min_payout_amount = 1.0;
+        let mut state = test_api_state_with_config(store, cfg);
         let address = state.config.runtime.shared_exchange_addresses[0]
             .address
             .clone();
@@ -7637,9 +7650,10 @@ mod tests {
     fn payout_destination_lookup_separates_memos_and_requires_known_exchange_memo() {
         use super::{handle_payout_destination, PayoutDestinationRequest};
         let store = require_test_store!();
-        let mut state = test_api_state(store);
-        state.config.runtime.memo_min_payout_amount = 10.0;
-        state.config.runtime.enforce_shared_exchange_memos = true;
+        let mut cfg = Config::default();
+        cfg.runtime.memo_min_payout_amount = 10.0;
+        cfg.runtime.enforce_shared_exchange_memos = true;
+        let state = test_api_state_with_config(store, cfg);
         let address = state.config.runtime.shared_exchange_addresses[0]
             .address
             .clone();
@@ -9012,6 +9026,65 @@ mod tests {
     }
 
     #[test]
+    fn solo_breakdown_pays_the_finder_and_preserves_recorded_credits() {
+        let store = require_test_store!();
+        let mut cfg = pplns_test_config("6h");
+        cfg.runtime.pool_fee_pct = 10.0;
+        cfg.runtime.payout_min_verified_shares = 3;
+        let base = UNIX_EPOCH + Duration::from_secs(7_300_000);
+        add_test_shares(
+            &store,
+            &[(
+                "pool-job",
+                "pool-user",
+                "wa",
+                100,
+                1,
+                "verified",
+                true,
+                base,
+            )],
+        );
+        let mut share = test_share(("solo-job", "solo-user", "wb", 100, 2, "verified", base));
+        share.solo = true;
+        store.add_share(share).unwrap();
+        let mut block = test_block((100, "solo-win", "solo-user", "wb", 1000, base, true, false));
+        block.solo = true;
+        store.add_block(&block).unwrap();
+        let breakdown =
+            build_block_reward_breakdown(&store, &cfg, 100, base + Duration::from_secs(3600))
+                .unwrap();
+        assert_eq!(breakdown.share_window.label, "Solo");
+        assert_eq!(breakdown.share_window.participant_count, 1);
+        assert_eq!(breakdown.participants.len(), 1);
+        let winner = &breakdown.participants[0];
+        assert!(winner.finder);
+        assert_eq!(winner.preview_share_pct, 100.0);
+        assert_eq!(winner.payout_share_pct, 100.0);
+        assert_eq!(winner.preview_credit, 900);
+        assert_eq!(winner.payout_credit, 900);
+        assert_eq!(winner.payout_status, RewardParticipantStatus::Included);
+        assert_eq!(winner.actual_credit, None);
+
+        // The historical fee differed from today's configured rate.
+        store
+            .apply_block_credits_and_mark_paid_with_fee(
+                block.height,
+                &[(block.finder.clone(), 950)],
+                Some(&PoolFeeRecord {
+                    amount: 50,
+                    fee_address: "pool-fee".into(),
+                    timestamp: base,
+                }),
+            )
+            .unwrap();
+        let recorded = build_block_reward_breakdown(&store, &cfg, 100, base).unwrap();
+        assert_eq!(recorded.actual_fee_amount, Some(50));
+        assert_eq!(recorded.actual_credit_total, 950);
+        assert_eq!(recorded.participants[0].delta_vs_payout, Some(50));
+    }
+
+    #[test]
     fn solo_blocks_estimate_the_full_reward_for_their_finder_only() {
         let store = require_test_store!();
         let cfg = pplns_test_config("24h");
@@ -9647,7 +9720,7 @@ mod tests {
                 replay_share,
                 Some(ShareReplayData {
                     job_id: "j-replay-a".to_string(),
-                    header_base: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                    header_base: vec![0; 92],
                     network_target: [0xff; 32],
                     created_at: base,
                 }),

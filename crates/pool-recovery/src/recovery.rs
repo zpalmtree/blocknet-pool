@@ -2420,10 +2420,14 @@ mod tests {
                  );"
             ))
             .expect("create isolated payout schema");
-        let separator = if url.contains('?') { '&' } else { '?' };
-        Some(format!(
-            "{url}{separator}options=-c%20search_path%3D{schema}"
-        ))
+        if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+            let separator = if url.contains('?') { '&' } else { '?' };
+            Some(format!(
+                "{url}{separator}options=-c%20search_path%3D{schema}"
+            ))
+        } else {
+            Some(format!("{url} options='-c search_path={schema}'"))
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

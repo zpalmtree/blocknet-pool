@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [features]
+# Shared isolated PostgreSQL fixtures for workspace tests.
+test-store = []
 # Load tests only: skips share proof hashing. Never for a real pool.
 loadtest-pow = []
 

@@ -225,12 +225,11 @@ mod tests {
 
     #[test]
     fn route_auth_params_and_disabled_postgres() {
-        let Ok(url) = std::env::var("BLOCKNET_POOL_TEST_POSTGRES_URL") else {
+        // The blocking Postgres client must be created outside a runtime.
+        let Some(store) = PoolStore::test_store() else {
             eprintln!("skipping postgres test: set BLOCKNET_POOL_TEST_POSTGRES_URL");
             return;
         };
-        // The blocking Postgres client must be created outside a runtime.
-        let store = PoolStore::open(&url, 2).expect("open store");
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
