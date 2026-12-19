@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::mem::ManuallyDrop;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 use postgres::{types::ToSql, Client, Config as PostgresConfig, NoTls, Row, Transaction};
 use serde::Deserialize;
 use tracing::{info, warn};
@@ -441,9 +441,38 @@ impl ManagedClient {
     }
 }
 
+/// Return the session to the next waiter even on an error or unwind. Each
+/// checkout leaves one free slot, and the store outlives the checkout.
+struct PooledConnection<'a> {
+    session: Option<Box<ManagedClient>>,
+    returns: &'a flume::Sender<Box<ManagedClient>>,
+}
+
+impl std::ops::Deref for PooledConnection<'_> {
+    type Target = ManagedClient;
+
+    fn deref(&self) -> &Self::Target {
+        self.session.as_deref().expect("checked out session")
+    }
+}
+
+impl std::ops::DerefMut for PooledConnection<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.session.as_deref_mut().expect("checked out session")
+    }
+}
+
+impl Drop for PooledConnection<'_> {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            self.returns.send(session).expect("connection pool alive");
+        }
+    }
+}
+
 pub struct PostgresStore {
-    conns: Vec<Mutex<ManagedClient>>,
-    next_conn: AtomicUsize,
+    idle: flume::Receiver<Box<ManagedClient>>,
+    returns: flume::Sender<Box<ManagedClient>>,
     url: String,
     schema: Option<String>,
     /// Dedicated session for the payout sweep advisory lock. Session locks
@@ -1712,21 +1741,14 @@ impl PostgresStore {
         READ_PERFORMANCE.get_or_init(Default::default).snapshot()
     }
 
-    fn conn(&self) -> MutexGuard<'_, ManagedClient> {
-        let pool_len = self.conns.len();
-        assert!(pool_len > 0, "postgres store connection unavailable");
-        let idx = self.next_conn.fetch_add(1, Ordering::Relaxed) % pool_len;
-        // A cheap balance/health read must not queue behind a history scan
-        // while another connection is idle. Acquire the selected connection
-        // atomically rather than racing an is_locked() check.
-        for offset in 0..pool_len {
-            if let Some(mut conn) = self.conns[(idx + offset) % pool_len].try_lock() {
-                conn.apply_statement_timeout_scope();
-                return conn;
-            }
-        }
-        // At full capacity retain bounded, blocking backpressure.
-        let mut conn = self.conns[idx].lock();
+    fn conn(&self) -> PooledConnection<'_> {
+        // When saturated, wait for *any* returned session. Waiting on one
+        // particular connection can strand submit workers behind retention
+        // for minutes while the rest of the pool is idle.
+        let mut conn = PooledConnection {
+            session: Some(self.idle.recv().expect("connection pool alive")),
+            returns: &self.returns,
+        };
         conn.apply_statement_timeout_scope();
         conn
     }
@@ -1765,17 +1787,21 @@ impl PostgresStore {
             ),
         }
 
-        let mut conns = Vec::with_capacity(pool_size);
-        conns.push(Mutex::new(ManagedClient::new(conn, url, schema, "primary")));
+        let (returns, idle) = flume::bounded(pool_size);
+        returns
+            .send(Box::new(ManagedClient::new(conn, url, schema, "primary")))
+            .expect("connection pool alive");
         for idx in 1..pool_size {
             let label = format!("pool conn {idx}");
             let extra = Self::connect_client(url, schema, &label)?;
-            conns.push(Mutex::new(ManagedClient::new(extra, url, schema, &label)));
+            returns
+                .send(Box::new(ManagedClient::new(extra, url, schema, &label)))
+                .expect("connection pool alive");
         }
 
         Ok(Arc::new(Self {
-            conns,
-            next_conn: AtomicUsize::new(0),
+            idle,
+            returns,
             url: url.to_string(),
             schema: schema.map(str::to_string),
             payout_sweep_lock_client: Mutex::new(None),
@@ -9602,13 +9628,13 @@ mod tests {
             )
             .unwrap();
         {
-            let mut writer = store.conns[0].lock();
+            let mut writer = store.conn();
             let mut write_tx = writer.transaction().unwrap();
             write_tx.batch_execute(
                 "INSERT INTO shares(job_id,miner,worker,difficulty,nonce,status,was_sampled,created_at)
                  VALUES ('late','late','rig',20,2,'provisional',FALSE,130);"
             ).unwrap();
-            let mut reader = store.conns[1].lock();
+            let mut reader = store.conn();
             let mut tx = reader.transaction().unwrap();
             tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SELECT ready FROM share_read_state WHERE singleton FOR UPDATE;").unwrap();
             let migration = include_str!("../../../scripts/backfill_share_read_minutes.sql");
@@ -9736,13 +9762,13 @@ mod tests {
             )
             .unwrap();
         {
-            let mut writer = store.conns[0].lock();
+            let mut writer = store.conn();
             let mut write_tx = writer.transaction().unwrap();
             write_tx.batch_execute(
                 "INSERT INTO shares(job_id,miner,worker,difficulty,nonce,status,was_sampled,created_at)
                  VALUES ('late','late-miner','rig',10,2,'rejected',FALSE,200);"
             ).unwrap();
-            let mut backfill = store.conns[1].lock();
+            let mut backfill = store.conn();
             let mut tx = backfill.transaction().unwrap();
             tx.batch_execute(
                 "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
@@ -9856,8 +9882,7 @@ mod tests {
     #[test]
     fn connection_acquisition_skips_busy_connection_postgres() {
         let Some(store) = test_store() else { return };
-        let busy = store.conns[0].lock();
-        store.next_conn.store(0, Ordering::Relaxed);
+        let busy = store.conn();
         let (tx, rx) = std::sync::mpsc::channel();
         let reader_store = Arc::clone(&store);
         let reader = std::thread::spawn(move || {
@@ -9908,29 +9933,50 @@ mod tests {
     }
 
     #[test]
-    fn connection_acquisition_waits_when_pool_is_full_postgres() {
+    fn connection_acquisition_waits_for_any_returned_session_postgres() {
         let Some(store) = test_store() else { return };
-        let first = store.conns[0].lock();
-        let second = store.conns[1].lock();
-        store.next_conn.store(0, Ordering::Relaxed);
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let maintenance = store.conn();
+        let mut other = store.conn();
+        let pid = |conn: &mut ManagedClient| -> i32 {
+            conn.query_one("SELECT pg_backend_pid()", &[])
+                .unwrap()
+                .get(0)
+        };
+        let other_pid = pid(&mut other);
+        const WAITERS: usize = 12;
+        let ready = Arc::new(std::sync::Barrier::new(WAITERS + 1));
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let reader_store = Arc::clone(&store);
-        let reader = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            let _conn = reader_store.conn();
-            done_tx.send(()).unwrap();
-        });
-        started_rx.recv().unwrap();
+        let readers = (0..WAITERS)
+            .map(|_| {
+                let store = Arc::clone(&store);
+                let ready = Arc::clone(&ready);
+                let done = done_tx.clone();
+                std::thread::spawn(move || {
+                    ready.wait();
+                    done.send(pid(&mut store.conn())).unwrap();
+                })
+            })
+            .collect::<Vec<_>>();
+        ready.wait();
         let early = done_rx.recv_timeout(Duration::from_millis(25));
-        drop(first);
-        drop(second);
-        reader.join().unwrap();
+        // All waiters must make progress on the one session that comes
+        // back, while the first session stays busy with retention.
+        drop(other);
+        let results = (0..WAITERS)
+            .map(|_| done_rx.recv_timeout(Duration::from_secs(2)))
+            .collect::<Result<Vec<_>, _>>();
+        drop(maintenance);
+        for reader in readers {
+            reader.join().unwrap();
+        }
         assert!(matches!(
             early,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         ));
-        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            results.expect("waiter stuck behind maintenance"),
+            vec![other_pid; WAITERS]
+        );
     }
 
     #[test]
