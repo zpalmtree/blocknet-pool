@@ -290,12 +290,12 @@ groups:
           summary: The gateway is using over 70% of its file descriptor limit
           description: At the limit it stops accepting miners; check for half-closed miner sockets and raise LimitNOFILE.
 
-      # TCP sockets beyond the gateway's live miners and the refused miners it
-      # holds until their retry delay are mostly connections the gateway has
-      # closed but still holds; the gateway allows 65,535
-      # descriptors and stops accepting miners when they run out.
+      # TCP sockets beyond the gateway's live miners, the refused miners it holds
+      # until their retry delay and nginx's clients are mostly connections the
+      # gateway has closed but still holds; it stops accepting miners when it runs
+      # out of descriptors.
       - alert: BlocknetPoolHeldSocketsHigh
-        expr: node_sockstat_TCP_inuse - scalar(blocknet_pool_gateway_miners) - scalar(blocknet_pool_gateway_held_connections or on() vector(0)) > 20000
+        expr: node_sockstat_TCP_inuse - scalar(blocknet_pool_gateway_miners) - scalar(blocknet_pool_gateway_held_connections or on() vector(0)) - scalar(bntpool_nginx_connections or on() vector(0)) > 20000
         for: 30m
         labels:
           severity: warning

@@ -10,12 +10,17 @@ out="${2:-/var/lib/prometheus/node-exporter/bntpool_nginx.prom}"
 # The count restarts with each day's log, which Prometheus treats as a counter reset.
 exhausted="$(grep -c 'worker_connections are not enough' "${error_log}" || true)"
 
+connections="$(ss -Htn state established '( sport = :443 or sport = :80 )' | wc -l)"
+
 tmp="$(mktemp "${out}.XXXXXX")"
 trap 'rm -f "${tmp}"' EXIT
 cat > "${tmp}" <<METRICS
 # HELP bntpool_nginx_connections_exhausted_total Connections nginx failed because a worker had none left.
 # TYPE bntpool_nginx_connections_exhausted_total counter
 bntpool_nginx_connections_exhausted_total ${exhausted:-0}
+# HELP bntpool_nginx_connections Established website and API client connections.
+# TYPE bntpool_nginx_connections gauge
+bntpool_nginx_connections ${connections}
 METRICS
 chmod 0644 "${tmp}"
 mv "${tmp}" "${out}"
