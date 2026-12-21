@@ -11,10 +11,14 @@ Apply the host hardening baseline on the current primary pool host. Idempotent.
     change anything root or the deploy user later executes or loads
 
 Usage:
-  scripts/provision_bntpool_hardening.sh [--nginx-site-only]
+  scripts/provision_bntpool_hardening.sh [--nginx-site-only|--nginx-main-only]
 
 --nginx-site-only uploads and validates just the nginx site config, then
 gracefully reloads nginx. It does not provision ownership, backups or services.
+
+--nginx-main-only installs the limits config and the worker connection and
+access log settings in nginx.conf, with the same validation and rollback. It
+does not touch the site config.
 
 Environment overrides:
   BNTPOOL_HOST                SSH host alias (default: bntpool)
@@ -29,9 +33,11 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
 fi
 
 nginx_site_only=0
+nginx_main_only=0
 case "${1:-}" in
   "") ;;
   --nginx-site-only) nginx_site_only=1 ;;
+  --nginx-main-only) nginx_main_only=1 ;;
   *) usage >&2; exit 2 ;;
 esac
 if (( $# > 1 )); then usage >&2; exit 2; fi
@@ -48,6 +54,55 @@ case "${host}" in
     fi
     ;;
 esac
+
+# nginx.conf belongs to the distribution package, so only these settings are
+# edited in place. Each proxied request holds two connections, and every one
+# needs a file descriptor.
+install_nginx_main() {
+  local script_dir
+  script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  echo "==> installing nginx limits, connection and access log settings on ${host}"
+  rsync -a --protect-args "${script_dir}/../deploy/nginx/bntpool-limits.conf" "${host}:${remote_dir}/deploy/nginx/bntpool-limits.conf"
+  ssh "${host}" "bash -s -- '${remote_dir}'" <<'REMOTE'
+set -euo pipefail
+main=/etc/nginx/nginx.conf
+limits=/etc/nginx/conf.d/bntpool-limits.conf
+backup=$(sudo mktemp -d /etc/nginx/.bntpool-main.XXXXXX)
+sudo cp -a "$main" "$backup/nginx.conf"
+sudo cp -a "$limits" "$backup/limits.conf"
+rollback() {
+  trap - ERR
+  sudo cp -a "$backup/nginx.conf" "$main"
+  sudo cp -a "$backup/limits.conf" "$limits"
+  sudo nginx -t && sudo systemctl reload nginx
+  sudo rm -rf "$backup"
+  echo 'nginx main config deployment failed; restored the previous config' >&2
+  exit 1
+}
+trap rollback ERR
+sudo install -m 0644 "$1/deploy/nginx/bntpool-limits.conf" "$limits"
+sudo sed -i -E \
+  -e '/^worker_rlimit_nofile /d' \
+  -e 's/^(worker_processes .*)$/\1\nworker_rlimit_nofile 65536;/' \
+  -e 's/^([[:space:]]*)worker_connections [0-9]+;/\1worker_connections 8192;/' \
+  -e 's#^([[:space:]]*)access_log /var/log/nginx/access\.log.*;#\1access_log /var/log/nginx/access.log combined if=$bntpool_access_logged;#' \
+  "$main"
+sudo grep -q '^worker_rlimit_nofile 65536;' "$main"
+sudo grep -q 'worker_connections 8192;' "$main"
+sudo grep -q 'if=$bntpool_access_logged;' "$main"
+sudo nginx -t
+sudo systemctl reload nginx
+sudo systemctl is-active --quiet nginx
+trap - ERR
+sudo rm -rf "$backup"
+REMOTE
+}
+
+if (( nginx_main_only )); then
+  install_nginx_main
+  echo "==> nginx main config deployed; pool services were not restarted"
+  exit 0
+fi
 
 if (( nginx_site_only )); then
   script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -106,6 +161,8 @@ ssh "${host}" "set -euo pipefail; \
   if sudo nginx -t; then sudo systemctl reload nginx; else \
     sudo cp -a /etc/nginx/sites-available/.bntpool.com.prev /etc/nginx/sites-available/bntpool.com; \
     echo 'nginx -t failed; restored the previous site config' >&2; exit 1; fi"
+
+install_nginx_main
 
 echo "==> installing nightly database backup"
 ssh "${host}" "set -euo pipefail; \
