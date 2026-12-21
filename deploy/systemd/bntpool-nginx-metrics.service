@@ -1,0 +1,13 @@
+[Unit]
+Description=Export nginx connection metrics for Prometheus
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/bntpool/nginx_connection_metrics.sh
+Nice=19
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateNetwork=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/prometheus/node-exporter

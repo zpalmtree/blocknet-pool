@@ -72,6 +72,19 @@ groups:
           summary: Pool API is down
           description: The on-host monitor cannot reach the API process.
 
+      - alert: BlocknetPoolMinerPagesFailing
+        expr: >-
+          sum by (route) (rate(blocknet_pool_monitor_api_route_error_count{route=~"miner_detail|miner_balance"}[15m]))
+          / sum by (route) (rate(blocknet_pool_monitor_api_route_count{route=~"miner_detail|miner_balance"}[15m])) > 0.05
+          and sum by (route) (rate(blocknet_pool_monitor_api_route_count{route=~"miner_detail|miner_balance"}[15m])) > 0.2
+        for: 15m
+        labels:
+          severity: warning
+          visibility: private
+        annotations:
+          summary: My Stats requests are failing
+          description: More than 5% of {{ $labels.route }} API requests have failed for 15 minutes. Look for slow queries in pg_stat_activity.
+
       - alert: BlocknetPoolStratumDown
         expr: blocknet_pool_monitor_stratum_up == 0
         for: 30s
@@ -624,6 +637,51 @@ groups:
         annotations:
           summary: Root filesystem is low on space
           description: The root filesystem has less than 15% free space remaining.
+
+      # The three-day trend evens out the daily log cycle. It extends from the space
+      # free now, so a cleanup clears the alert at once.
+      - alert: BlocknetPoolRootDiskFillingUp
+        expr: >-
+          node_filesystem_avail_bytes{mountpoint="/",fstype!~"tmpfs|overlay|squashfs"}
+          + 14 * 86400 * deriv(node_filesystem_avail_bytes{mountpoint="/",fstype!~"tmpfs|overlay|squashfs"}[3d]) < 0
+          and node_filesystem_avail_bytes{mountpoint="/",fstype!~"tmpfs|overlay|squashfs"} offset 3d > 0
+        for: 2h
+        labels:
+          severity: warning
+          visibility: private
+        annotations:
+          summary: Root filesystem will fill within two weeks
+          description: At the last three days' rate the root filesystem runs out of space in under 14 days. Check the share partitions, /var/backups/blocknet-pool and /var/log/nginx.
+
+      - alert: BlocknetPoolRootDiskCritical
+        expr: 100 * node_filesystem_avail_bytes{mountpoint="/",fstype!~"tmpfs|overlay|squashfs"} / node_filesystem_size_bytes{mountpoint="/",fstype!~"tmpfs|overlay|squashfs"} < 5
+        for: 10m
+        labels:
+          severity: critical
+          visibility: private
+        annotations:
+          summary: Root filesystem is almost full
+          description: The root filesystem has less than 5% free space remaining. Postgres stops accepting shares when it runs out.
+
+      - alert: BlocknetPoolNginxConnectionsExhausted
+        expr: increase(bntpool_nginx_connections_exhausted_total[15m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          visibility: private
+        annotations:
+          summary: nginx is refusing website and API connections
+          description: nginx workers have no connections left, so some website and API requests fail. Mining is not affected. Raise worker_connections in nginx.conf.
+
+      - alert: BlocknetPoolNginxMetricsStale
+        expr: time() - node_textfile_mtime_seconds{file=~".*bntpool_nginx.prom"} > 900 or absent(bntpool_nginx_connections_exhausted_total)
+        for: 15m
+        labels:
+          severity: warning
+          visibility: private
+        annotations:
+          summary: nginx connection metrics are stale
+          description: bntpool-nginx-metrics.timer has not updated for 15 minutes, so nginx connection failures would go unnoticed.
 
       - alert: BlocknetPoolMemoryPressure
         expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.1

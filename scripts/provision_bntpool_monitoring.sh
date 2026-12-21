@@ -65,6 +65,7 @@ rsync "${rsync_args[@]}" \
   "${host}:${remote_dir}/"
 rsync "${rsync_args[@]}" \
   "${repo_dir}/scripts/alertmanager_discord_relay.py" \
+  "${repo_dir}/scripts/nginx_connection_metrics.sh" \
   "${host}:${remote_dir}/scripts/"
 
 if [[ "${skip_packages}" -eq 0 ]]; then
@@ -107,6 +108,11 @@ sudo install -m 0644 "${REMOTE_DIR}/deploy/systemd/prometheus-blackbox-exporter.
 sudo install -m 0644 "${REMOTE_DIR}/deploy/systemd/prometheus-node-exporter.service.d/override.conf" "/etc/systemd/system/${node_exporter_unit}.d/override.conf"
 sudo install -m 0644 "${REMOTE_DIR}/deploy/systemd/blocknet-pool-alertmanager-discord-relay.service" /etc/systemd/system/blocknet-pool-alertmanager-discord-relay.service
 sudo chmod 0755 "${REMOTE_DIR}/scripts/alertmanager_discord_relay.py"
+# Root runs this one, so it lives outside the deploy user's tree.
+sudo install -d -o root -g root -m 0755 /usr/local/lib/bntpool
+sudo install -o root -g root -m 0755 "${REMOTE_DIR}/scripts/nginx_connection_metrics.sh" /usr/local/lib/bntpool/nginx_connection_metrics.sh
+sudo install -m 0644 "${REMOTE_DIR}/deploy/systemd/bntpool-nginx-metrics.service" /etc/systemd/system/bntpool-nginx-metrics.service
+sudo install -m 0644 "${REMOTE_DIR}/deploy/systemd/bntpool-nginx-metrics.timer" /etc/systemd/system/bntpool-nginx-metrics.timer
 
 sudo python3 - <<'PY'
 import json
@@ -161,6 +167,7 @@ alertmanager_unit="$(systemctl list-unit-files --type=service --no-legend | awk 
 node_exporter_unit="$(systemctl list-unit-files --type=service --no-legend | awk '/^(prometheus-node-exporter|node-exporter)\.service / {print $1; exit}')"
 blackbox_unit="$(systemctl list-unit-files --type=service --no-legend | awk '/^(prometheus-blackbox-exporter|blackbox-exporter)\.service / {print $1; exit}')"
 
+sudo systemctl enable --now bntpool-nginx-metrics.timer
 sudo systemctl enable prometheus "${alertmanager_unit}" "${node_exporter_unit}" "${blackbox_unit}" blocknet-pool-alertmanager-discord-relay.service
 sudo systemctl restart "${node_exporter_unit}" "${blackbox_unit}" blocknet-pool-alertmanager-discord-relay.service "${alertmanager_unit}" prometheus
 sudo systemctl is-active prometheus "${alertmanager_unit}" "${node_exporter_unit}" "${blackbox_unit}" blocknet-pool-alertmanager-discord-relay.service

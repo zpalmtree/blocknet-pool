@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Writes nginx connection metrics for the node exporter's textfile collector.
+# nginx logs one line each time a worker has no connection left; those requests
+# fail before any upstream sees them, so nothing else on the host notices.
+set -euo pipefail
+
+error_log="${1:-/var/log/nginx/error.log}"
+out="${2:-/var/lib/prometheus/node-exporter/bntpool_nginx.prom}"
+
+# The count restarts with each day's log, which Prometheus treats as a counter reset.
+exhausted="$(grep -c 'worker_connections are not enough' "${error_log}" || true)"
+
+tmp="$(mktemp "${out}.XXXXXX")"
+trap 'rm -f "${tmp}"' EXIT
+cat > "${tmp}" <<METRICS
+# HELP bntpool_nginx_connections_exhausted_total Connections nginx failed because a worker had none left.
+# TYPE bntpool_nginx_connections_exhausted_total counter
+bntpool_nginx_connections_exhausted_total ${exhausted:-0}
+METRICS
+chmod 0644 "${tmp}"
+mv "${tmp}" "${out}"

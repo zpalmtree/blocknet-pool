@@ -1,0 +1,100 @@
+# Run from this directory: promtool test rules host-capacity.test.yml
+rule_files:
+- blocknet-pool.rules.yml
+evaluation_interval: 5m
+tests:
+- name: A steady 35 GB/day loss alerts two weeks out; a cleanup clears it
+  interval: 5m
+  input_series:
+  # 700 GB falling 1.46 GB an hour for 10 days, then 250 GB freed.
+  - series: node_filesystem_avail_bytes{mountpoint="/",fstype="ext4"}
+    values: 700e9-1.2167e8x2880 600e9-1.2167e8x288
+  - series: node_filesystem_size_bytes{mountpoint="/",fstype="ext4"}
+    values: 1967e9x3168
+  alert_rule_test:
+  - eval_time: 5d
+    alertname: BlocknetPoolRootDiskFillingUp
+    exp_alerts: []
+  - eval_time: 9d
+    alertname: BlocknetPoolRootDiskFillingUp
+    exp_alerts:
+    - exp_labels:
+        alertname: BlocknetPoolRootDiskFillingUp
+        severity: warning
+        visibility: private
+        mountpoint: /
+        fstype: ext4
+      exp_annotations:
+        summary: Root filesystem will fill within two weeks
+        description: At the last three days' rate the root filesystem runs out of space in under 14 days. Check the share partitions, /var/backups/blocknet-pool and /var/log/nginx.
+  - eval_time: 10d2h
+    alertname: BlocknetPoolRootDiskFillingUp
+    exp_alerts: []
+  - eval_time: 9d
+    alertname: BlocknetPoolRootDiskCritical
+    exp_alerts: []
+- name: nginx running out of connections alerts and a daily log reset does not
+  interval: 1m
+  input_series:
+  - series: bntpool_nginx_connections_exhausted_total{instance="127.0.0.1:9100",job="node"}
+    values: 500x60 0x60 0+20x30
+  - series: node_textfile_mtime_seconds{file="/var/lib/prometheus/node-exporter/bntpool_nginx.prom",instance="127.0.0.1:9100",job="node"}
+    values: 0+60x150
+  alert_rule_test:
+  - eval_time: 1h10m
+    alertname: BlocknetPoolNginxConnectionsExhausted
+    exp_alerts: []
+  - eval_time: 1h10m
+    alertname: BlocknetPoolNginxMetricsStale
+    exp_alerts: []
+  - eval_time: 2h20m
+    alertname: BlocknetPoolNginxConnectionsExhausted
+    exp_alerts:
+    - exp_labels:
+        alertname: BlocknetPoolNginxConnectionsExhausted
+        severity: warning
+        visibility: private
+        instance: 127.0.0.1:9100
+        job: node
+      exp_annotations:
+        summary: nginx is refusing website and API connections
+        description: nginx workers have no connections left, so some website and API requests fail. Mining is not affected. Raise worker_connections in nginx.conf.
+- name: Missing nginx metrics alert
+  interval: 1m
+  input_series:
+  - series: up{job="node"}
+    values: 1x60
+  alert_rule_test:
+  - eval_time: 40m
+    alertname: BlocknetPoolNginxMetricsStale
+    exp_alerts:
+    - exp_labels:
+        alertname: BlocknetPoolNginxMetricsStale
+        severity: warning
+        visibility: private
+      exp_annotations:
+        summary: nginx connection metrics are stale
+        description: bntpool-nginx-metrics.timer has not updated for 15 minutes, so nginx connection failures would go unnoticed.
+- name: My Stats alerts above 5% failures, per route
+  interval: 1m
+  input_series:
+  - series: blocknet_pool_monitor_api_route_count{route="miner_detail"}
+    values: 0+4800x90
+  - series: blocknet_pool_monitor_api_route_error_count{route="miner_detail"}
+    values: 0+1300x90
+  - series: blocknet_pool_monitor_api_route_count{route="miner_balance"}
+    values: 0+200000x90
+  - series: blocknet_pool_monitor_api_route_error_count{route="miner_balance"}
+    values: 0+700x90
+  alert_rule_test:
+  - eval_time: 1h
+    alertname: BlocknetPoolMinerPagesFailing
+    exp_alerts:
+    - exp_labels:
+        alertname: BlocknetPoolMinerPagesFailing
+        severity: warning
+        visibility: private
+        route: miner_detail
+      exp_annotations:
+        summary: My Stats requests are failing
+        description: More than 5% of miner_detail API requests have failed for 15 minutes. Look for slow queries in pg_stat_activity.
