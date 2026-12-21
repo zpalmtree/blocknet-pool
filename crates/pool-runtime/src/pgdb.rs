@@ -2101,12 +2101,19 @@ impl PostgresStore {
         Ok(rows.into_iter().map(row_to_share).collect())
     }
 
+    /// The range on `miner` and the ORDER BY match the (miner, created_at DESC)
+    /// index read backward, so each partition costs one index lookup. With
+    /// `miner = $1` the planner may walk a created_at index instead, which for a
+    /// large miner reads every older partition it has no shares in.
     pub fn first_share_at_for_miner(&self, address: &str) -> Result<Option<SystemTime>> {
-        let row = self.conn().query_one(
-            "SELECT MIN(created_at) FROM shares WHERE miner = $1",
+        let row = self.conn().query_opt(
+            "SELECT created_at FROM shares
+             WHERE miner >= $1 AND miner <= $1
+             ORDER BY miner DESC, created_at ASC
+             LIMIT 1",
             &[&address],
         )?;
-        Ok(row.get::<_, Option<i64>>(0).map(from_unix))
+        Ok(row.map(|row| from_unix(row.get::<_, i64>(0))))
     }
 
     /// One miner's PPLNS shares in `[start, end]`, in no particular order.
@@ -12794,6 +12801,31 @@ mod tests {
         store.compact_miner_share_count_deltas().unwrap();
         assert_share_projections_match_raw(&store);
         assert!(store.miner_lifetime_counts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn first_share_reads_the_miner_index_in_every_partition_postgres() {
+        let Some(store) = test_store() else { return };
+        let week = share_partitions::WEEK_SECS;
+        let base = share_partitions::week_start(now_unix()) - 6 * week;
+        let mut admin = store.open_independent_session().expect("admin session");
+        share_partitions::maintain(&mut admin, base).expect("create old weeks");
+        for (miner, nonce, at) in [
+            ("miner-old", 1, base + 50),
+            ("miner-old", 2, base + week + 50),
+            ("miner-new", 3, base + week + 900),
+            ("miner-new", 4, base + week + 300),
+            ("miner-new-suffix", 5, base + 10),
+        ] {
+            store
+                .add_share_with_replay_and_id(share_at("job", miner, nonce, "verified", at), None)
+                .expect("insert share");
+        }
+        let first = |miner: &str| store.first_share_at_for_miner(miner).unwrap().map(to_unix);
+        assert_eq!(first("miner-old"), Some(base + 50));
+        assert_eq!(first("miner-new"), Some(base + week + 300));
+        assert_eq!(first("miner"), None);
+        assert_eq!(first("miner-zzz"), None);
     }
 
     #[test]
