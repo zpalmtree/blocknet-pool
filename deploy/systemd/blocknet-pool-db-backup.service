@@ -10,11 +10,12 @@ Nice=19
 IOSchedulingClass=idle
 UMask=0077
 # Balances, payouts, blocks and credit history are kept in full. Raw shares and
-# the read models derived from them are bulk (~110 GB) and are skipped to keep
-# the nightly run light on the live pool.
+# the read models derived from them are bulk (hundreds of GB) and are skipped to
+# keep the nightly run light on the live pool. shares is partitioned, and
+# --exclude-table-data-and-children=shares alone would still dump every partition's rows.
 ExecStart=/bin/sh -c 'set -eu; out=/var/backups/blocknet-pool/blocknet_pool-$(date -u +%%Y%%m%%dT%%H%%M%%SZ).dump; \
   pg_dump -d blocknet_pool -Fc -Z 6 \
-    --exclude-table-data=shares --exclude-table-data=share_job_replays \
+    --exclude-table-data-and-children=shares --exclude-table-data=share_job_replays \
     --exclude-table-data=share_read_minutes --exclude-table-data=share_read_miners \
     --exclude-table-data=share_read_deltas --exclude-table-data=seen_shares \
     -f "$out.partial"; \
