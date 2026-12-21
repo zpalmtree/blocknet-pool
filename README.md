@@ -478,7 +478,7 @@ unchanged: same port, gateway, vardiff, verification, memos and payouts.
 
 ## Retention & Summary Rollups
 
-- Retention worker runs hourly, keeping detailed shares for 90 days and payout rows for 365 days.
+- Retention worker runs hourly, keeping detailed shares for 45 days and payout rows for 365 days.
 - Old rows are rolled up into summary tables before prune:
   - `share_daily_summaries`
   - `payout_daily_summaries`

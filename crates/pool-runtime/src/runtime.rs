@@ -29,7 +29,7 @@ const SHARE_PARTITION_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 
 const GROWTH_MODE_META_KEY: &str = "growth_mode_v1";
 const GROWTH_MODE_TICK: Duration = Duration::from_secs(30);
 const HEAP_TRIM_INTERVAL: Duration = Duration::from_secs(60);
-const SHARES_RETENTION: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+const SHARES_RETENTION: Duration = Duration::from_secs(45 * 24 * 60 * 60);
 const PAYOUTS_RETENTION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 pub struct SharedRuntime {

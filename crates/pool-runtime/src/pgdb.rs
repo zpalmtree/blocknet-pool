@@ -29,6 +29,9 @@ use pool_common::db::{
 };
 
 const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
+/// How long one retention cycle spends deleting expired replay rows.
+const REPLAY_PRUNE_BUDGET: Duration = Duration::from_secs(5 * 60);
+const REPLAY_PRUNE_WINDOW_SECS: i64 = 60 * 60;
 
 static READ_PERFORMANCE: OnceLock<crate::telemetry::NamedTimedOperationTracker> = OnceLock::new();
 
@@ -6703,11 +6706,12 @@ impl PostgresStore {
     /// Rolls up and removes shares older than the day containing `before`.
     /// Returns how many share rows were removed.
     ///
-    /// Weekly partitions are dropped whole once all of their range is past the
-    /// cutoff, so a partition straddling it keeps up to a week of expired rows
+    /// Partitions are dropped whole once all of their range is past the cutoff,
+    /// so a weekly partition straddling it keeps up to a week of expired rows
     /// until then. Rows outside weekly partitions (all of a plain table, the
-    /// legacy and DEFAULT partitions) are deleted by row as they expire. Each
-    /// row is rolled up exactly once, in the transaction that removes it.
+    /// DEFAULT partition, and a legacy partition the cutoff is still inside) are
+    /// deleted by row as they expire. Each row is rolled up exactly once, in the
+    /// transaction that removes it.
     pub(crate) fn rollup_and_prune_shares_before(&self, before: SystemTime) -> Result<u64> {
         let cutoff = floor_to_day_start_unix(to_unix(before));
         if cutoff <= 0 {
@@ -6721,10 +6725,22 @@ impl PostgresStore {
             .filter(|partition| partition.is_bounded())
             .cloned()
             .collect::<Vec<_>>();
+        // The legacy partition holds every row below its upper bound.
+        let expired_legacy_upper = partitions
+            .iter()
+            .filter(|partition| !partition.is_default && partition.lower.is_none())
+            .filter_map(|partition| partition.upper)
+            .filter(|upper| *upper <= cutoff)
+            .max()
+            .unwrap_or(i64::MIN);
 
         let mut removed = 0u64;
         let mut tx = conn.transaction()?;
         for (lower, upper) in share_partitions::row_retention_ranges(&weekly, cutoff) {
+            let lower = lower.max(expired_legacy_upper);
+            if lower >= upper {
+                continue;
+            }
             rollup_shares(
                 &mut tx,
                 "shares",
@@ -6741,42 +6757,21 @@ impl PostgresStore {
         tx.commit().context("commit share retention transaction")?;
 
         let mut replay_bound = cutoff;
-        for partition in &weekly {
+        for partition in partitions.iter().filter(|partition| !partition.is_default) {
             let expired = partition.upper.is_some_and(|upper| upper <= cutoff);
             let dropped = if expired {
-                drop_share_partition(&mut conn, &partition.name, false)?
+                drop_share_partition(&mut conn, &partition.name)?
             } else {
                 None
             };
             match dropped {
                 Some(rows) => removed += rows,
-                None => replay_bound = replay_bound.min(partition.lower.unwrap_or(cutoff)),
+                // Without a lower bound the partition may hold a share of any
+                // older replay.
+                None => replay_bound = replay_bound.min(partition.lower.unwrap_or(i64::MIN)),
             }
         }
-        // The legacy partition empties once the cutoff passes its upper bound.
-        for partition in partitions.iter().filter(|partition| {
-            !partition.is_default
-                && !partition.is_bounded()
-                && partition.upper.is_some_and(|upper| upper <= cutoff)
-        }) {
-            drop_share_partition(&mut conn, &partition.name, true)?;
-        }
-
-        // A replay row keeps its first share's created_at, so one whose shares
-        // are all gone starts before the cutoff and, short of DEFAULT rows in a
-        // gap, before every weekly partition still present. The bound only
-        // narrows the scan (a replay it skips goes once the bound passes it);
-        // NOT EXISTS decides.
-        conn.execute(
-            "DELETE FROM share_job_replays replay
-             WHERE replay.created_at < $1
-               AND NOT EXISTS (
-                 SELECT 1 FROM shares share
-                 WHERE share.job_id = replay.job_id
-             )",
-            &[&replay_bound],
-        )
-        .context("prune orphaned share_job_replays after share retention")?;
+        prune_share_job_replays(&mut conn, replay_bound)?;
         Ok(removed)
     }
 
@@ -7491,14 +7486,9 @@ fn rollup_shares(
 
 /// Drops one expired share partition, rolling up its rows and queueing the
 /// read-projection deltas the share triggers would have written for a DELETE,
-/// in one transaction. With `require_empty` it only drops an empty partition.
-/// Returns the rows removed, or `None` when it stays (lock busy, or rows left
-/// in a partition that had to be empty).
-fn drop_share_partition(
-    conn: &mut ManagedClient,
-    name: &str,
-    require_empty: bool,
-) -> Result<Option<u64>> {
+/// in one transaction. Returns the rows removed, or `None` when it stays because
+/// its lock was busy.
+fn drop_share_partition(conn: &mut ManagedClient, name: &str) -> Result<Option<u64>> {
     let table = share_partitions::quote_ident(name);
     let mut tx = conn.transaction()?;
     // SHARE keeps the rows fixed between the rollup and the drop; expired
@@ -7521,50 +7511,36 @@ fn drop_share_partition(
         Err(err) => return Err(err).with_context(|| format!("lock share partition {name}")),
     }
 
-    let rows = if require_empty {
-        let empty = tx
-            .query_one(&format!("SELECT NOT EXISTS (SELECT 1 FROM {table})"), &[])?
-            .get::<_, bool>(0);
-        if !empty {
-            warn!(
-                partition = name,
-                "expired share partition still has rows; keeping it"
-            );
-            return Ok(None);
-        }
-        0
-    } else {
-        rollup_shares(&mut tx, &table, "TRUE", &[&SECONDS_PER_DAY])?;
-        // Mirrors capture_share_read_minutes and capture_miner_share_count_delta
-        // for a DELETE of every row, which a DROP does not fire.
-        tx.query_one(
-            &format!(
-                "WITH removed AS (
-                    SELECT created_at / 60 * 60 AS minute, miner,
-                           CASE WHEN status NOT IN ('','verified','provisional')
-                                     THEN CASE WHEN solo THEN 'solo_rejected' ELSE 'rejected' END
-                                WHEN solo THEN 'solo' ELSE status END AS status,
-                           COUNT(*)::bigint AS n, SUM(difficulty)::bigint AS work
-                    FROM {table}
-                    GROUP BY 1, 2, 3
-                 ), minute_deltas AS (
-                    INSERT INTO share_read_deltas(minute,miner,status,shares,work)
-                    SELECT minute, miner, status, -n, -work FROM removed
-                 ), count_deltas AS (
-                    INSERT INTO miner_share_count_deltas(miner,accepted,rejected)
-                    SELECT miner,
-                           -COALESCE(SUM(n) FILTER (WHERE status IN ('verified','provisional','solo')), 0),
-                           -COALESCE(SUM(n) FILTER (WHERE status NOT IN ('verified','provisional','solo')), 0)
-                    FROM removed GROUP BY miner
-                 )
-                 SELECT COALESCE(SUM(n), 0)::bigint FROM removed"
-            ),
-            &[],
-        )
-        .with_context(|| format!("queue read deltas for share partition {name}"))?
-        .get::<_, i64>(0)
-        .max(0) as u64
-    };
+    rollup_shares(&mut tx, &table, "TRUE", &[&SECONDS_PER_DAY])?;
+    // Mirrors capture_share_read_minutes and capture_miner_share_count_delta
+    // for a DELETE of every row, which a DROP does not fire.
+    let rows = tx.query_one(
+        &format!(
+            "WITH removed AS (
+                SELECT created_at / 60 * 60 AS minute, miner,
+                       CASE WHEN status NOT IN ('','verified','provisional')
+                                 THEN CASE WHEN solo THEN 'solo_rejected' ELSE 'rejected' END
+                            WHEN solo THEN 'solo' ELSE status END AS status,
+                       COUNT(*)::bigint AS n, SUM(difficulty)::bigint AS work
+                FROM {table}
+                GROUP BY 1, 2, 3
+             ), minute_deltas AS (
+                INSERT INTO share_read_deltas(minute,miner,status,shares,work)
+                SELECT minute, miner, status, -n, -work FROM removed
+             ), count_deltas AS (
+                INSERT INTO miner_share_count_deltas(miner,accepted,rejected)
+                SELECT miner,
+                       -COALESCE(SUM(n) FILTER (WHERE status IN ('verified','provisional','solo')), 0),
+                       -COALESCE(SUM(n) FILTER (WHERE status NOT IN ('verified','provisional','solo')), 0)
+                FROM removed GROUP BY miner
+             )
+             SELECT COALESCE(SUM(n), 0)::bigint FROM removed"
+        ),
+        &[],
+    )
+    .with_context(|| format!("queue read deltas for share partition {name}"))?
+    .get::<_, i64>(0)
+    .max(0) as u64;
 
     // Dropping a partition detaches it under ACCESS EXCLUSIVE on `shares`.
     for attempt in 1..=share_partitions::DDL_LOCK_ATTEMPTS {
@@ -7590,6 +7566,52 @@ fn drop_share_partition(
         "shares busy; retrying the partition drop next cycle"
     );
     Ok(None)
+}
+
+/// Deletes replay rows older than `before` that no remaining share uses.
+///
+/// A replay row keeps its first share's created_at, so one whose shares are all
+/// gone starts before the retention cutoff and, short of DEFAULT rows in a gap,
+/// before every partition still present. The bound only narrows the scan (a
+/// replay it skips goes once the bound passes it); NOT EXISTS decides.
+///
+/// Works through an hour of replays per statement and stops after
+/// [`REPLAY_PRUNE_BUDGET`]; the next cycle continues.
+fn prune_share_job_replays(conn: &mut ManagedClient, before: i64) -> Result<u64> {
+    let started = Instant::now();
+    let mut removed = 0u64;
+    let mut cursor = 0i64;
+    while cursor < before && started.elapsed() < REPLAY_PRUNE_BUDGET {
+        let Some(lower) = conn
+            .query_one(
+                "SELECT MIN(created_at) FROM share_job_replays
+                 WHERE created_at >= $1 AND created_at < $2",
+                &[&cursor, &before],
+            )
+            .context("find expired share_job_replays")?
+            .get::<_, Option<i64>>(0)
+        else {
+            break;
+        };
+        let upper = lower.saturating_add(REPLAY_PRUNE_WINDOW_SECS).min(before);
+        let mut tx = conn.transaction()?;
+        // Look each job up by index; a hash join would read every share.
+        tx.batch_execute("SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off")?;
+        removed += tx
+            .execute(
+                "DELETE FROM share_job_replays replay
+                 WHERE replay.created_at >= $1 AND replay.created_at < $2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM shares share
+                     WHERE share.job_id = replay.job_id
+                 )",
+                &[&lower, &upper],
+            )
+            .context("prune orphaned share_job_replays after share retention")?;
+        tx.commit().context("commit share_job_replays retention")?;
+        cursor = upper;
+    }
+    Ok(removed)
 }
 
 fn log_share_partition_maintenance(report: &share_partitions::SharePartitionMaintenance) {
@@ -12829,6 +12851,41 @@ mod tests {
     }
 
     #[test]
+    fn replay_retention_walks_windows_and_keeps_used_jobs_postgres() {
+        let Some(store) = test_store() else { return };
+        let now = now_unix();
+        let old = now - 60 * SECONDS_PER_DAY;
+        for (job, at) in [
+            ("gone-a", old),
+            ("gone-b", old + 10),
+            ("used", old + 20),
+            ("gone-c", old + 5 * REPLAY_PRUNE_WINDOW_SECS),
+            ("gone-d", old + 9 * SECONDS_PER_DAY),
+            ("recent", now - 60),
+        ] {
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO share_job_replays(job_id, header_base, network_target, created_at)
+                     VALUES ($1, ''::bytea, ''::bytea, $2)",
+                    &[&job, &at],
+                )
+                .unwrap();
+        }
+        store
+            .add_share_with_replay_and_id(share_at("used", "miner-a", 1, "verified", now), None)
+            .unwrap();
+        let mut conn = store.conn();
+        assert_eq!(
+            prune_share_job_replays(&mut conn, now - SECONDS_PER_DAY).unwrap(),
+            4
+        );
+        assert_eq!(prune_share_job_replays(&mut conn, i64::MIN).unwrap(), 0);
+        drop(conn);
+        assert_eq!(replay_job_ids(&store), vec!["recent", "used"]);
+    }
+
+    #[test]
     fn partition_script_converts_plain_shares_online_postgres() {
         if test_postgres_url().is_none() || !psql_available() {
             return;
@@ -13056,7 +13113,8 @@ mod tests {
         run_partition_script(&url, &schema, &["migrate"]);
         assert_eq!(index_count(), indexes_before);
 
-        // Retention empties the legacy partition by row, then drops it; the id
+        // Retention removes legacy rows as they expire while the cutoff is inside
+        // the partition, then rolls up the rest and drops it whole; the id
         // sequence survives the drop.
         let removed = store
             .rollup_and_prune_shares_before(from_unix(now - 30 * SECONDS_PER_DAY))

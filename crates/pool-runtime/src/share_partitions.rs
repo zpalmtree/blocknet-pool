@@ -73,8 +73,9 @@ pub(crate) struct SharePartition {
 }
 
 impl SharePartition {
-    /// A weekly partition, dropped whole once expired. The DEFAULT and legacy
-    /// partitions are unbounded on at least one side and expire by row.
+    /// A weekly partition. The DEFAULT and legacy partitions are unbounded on at
+    /// least one side, and expired rows in them are deleted by row until the
+    /// legacy partition has expired as a whole.
     pub(crate) fn is_bounded(&self) -> bool {
         !self.is_default && self.lower.is_some() && self.upper.is_some()
     }
