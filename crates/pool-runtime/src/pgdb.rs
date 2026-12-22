@@ -7810,6 +7810,10 @@ fn merge_optional_later(
 /// setup and a running engine's writes wait on each other, the setup gives
 /// up first and the running engine's transaction proceeds.
 const SCHEMA_LOCK_TIMEOUT: &str = "500ms";
+/// Lock wait used once a vacuum is seen on a pool table. Postgres cancels an
+/// autovacuum for a statement that has waited `deadlock_timeout` on it, so
+/// the wait has to outlast that.
+const SCHEMA_VACUUM_LOCK_TIMEOUT: &str = "1500ms";
 const SCHEMA_SETUP_ATTEMPTS: u32 = 20;
 const SCHEMA_SETUP_RETRY_MAX: Duration = Duration::from_secs(5);
 
@@ -7903,10 +7907,11 @@ fn apply_schema_if_changed(conn: &mut Client) -> Result<()> {
 /// Runs the idempotent schema setup, retrying when a statement times out on
 /// a table lock or is chosen as a deadlock victim.
 fn apply_schema_retrying_locks(conn: &mut Client) -> Result<()> {
-    conn.batch_execute(&format!("SET lock_timeout = '{SCHEMA_LOCK_TIMEOUT}'"))
-        .context("set schema setup lock timeout")?;
     let mut attempt = 1;
+    let mut lock_timeout = SCHEMA_LOCK_TIMEOUT;
     let result = loop {
+        conn.batch_execute(&format!("SET lock_timeout = '{lock_timeout}'"))
+            .context("set schema setup lock timeout")?;
         match apply_schema(conn) {
             Ok(()) => break Ok(()),
             Err(err) if attempt < SCHEMA_SETUP_ATTEMPTS && is_lock_conflict(&err) => {
@@ -7918,6 +7923,11 @@ fn apply_schema_retrying_locks(conn: &mut Client) -> Result<()> {
                     "schema setup waited on a table lock in use; retrying"
                 );
                 std::thread::sleep(delay);
+                lock_timeout = if vacuum_holds_a_table(conn)? {
+                    SCHEMA_VACUUM_LOCK_TIMEOUT
+                } else {
+                    SCHEMA_LOCK_TIMEOUT
+                };
                 attempt += 1;
             }
             Err(err) => break Err(err),
@@ -7939,9 +7949,114 @@ fn is_lock_conflict(err: &anyhow::Error) -> bool {
         })
 }
 
+/// Whether a vacuum or analyze is working on one of this schema's tables.
+/// Read from its lock mode, since `pg_stat_activity` hides autovacuum workers
+/// from an ordinary role.
+fn vacuum_holds_a_table(conn: &mut Client) -> Result<bool> {
+    Ok(conn
+        .query_one(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_locks l
+                 JOIN pg_database d ON d.oid = l.database AND d.datname = current_database()
+                 JOIN pg_class c ON c.oid = l.relation
+                 JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = current_schema()
+                 WHERE l.locktype = 'relation' AND l.granted
+                   AND l.mode = 'ShareUpdateExclusiveLock'
+             )",
+            &[],
+        )
+        .context("look for a vacuum on the pool tables")?
+        .get(0))
+}
+
+/// The schema setup's session. It leaves out each `CREATE INDEX IF NOT
+/// EXISTS` and `ADD COLUMN IF NOT EXISTS` whose index or column is already
+/// there: Postgres locks the table before it checks, which on a busy table
+/// waits for its writers and any vacuum just to change nothing.
+struct SchemaSetup<'a> {
+    conn: &'a mut Client,
+    indexes: HashSet<String>,
+    columns: HashSet<(String, String)>,
+}
+
+impl<'a> SchemaSetup<'a> {
+    fn new(conn: &'a mut Client) -> Result<Self> {
+        let indexes = conn
+            .query(
+                "SELECT c.relname::text FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = current_schema() AND c.relkind IN ('i', 'I')",
+                &[],
+            )
+            .context("list existing indexes")?
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        let columns = conn
+            .query(
+                "SELECT c.relname::text, a.attname::text FROM pg_attribute a
+                 JOIN pg_class c ON c.oid = a.attrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p')
+                   AND a.attnum > 0 AND NOT a.attisdropped",
+                &[],
+            )
+            .context("list existing columns")?
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        Ok(Self {
+            conn,
+            indexes,
+            columns,
+        })
+    }
+
+    fn batch_execute(&mut self, sql: &str) -> Result<(), postgres::Error> {
+        let pending = self.pending(sql);
+        if pending.trim().is_empty() {
+            return Ok(());
+        }
+        self.conn.batch_execute(&pending)
+    }
+
+    /// `sql` without the statements that would change nothing. A statement it
+    /// can leave out starts on its own line and ends at the next semicolon
+    /// that closes a line.
+    fn pending(&self, sql: &str) -> String {
+        let mut pending = String::with_capacity(sql.len());
+        let mut skipping = false;
+        for line in sql.split_inclusive('\n') {
+            skipping = skipping || self.already_applied(line);
+            if !skipping {
+                pending.push_str(line);
+            }
+            if line.trim_end().ends_with(';') {
+                skipping = false;
+            }
+        }
+        pending
+    }
+
+    fn already_applied(&self, line: &str) -> bool {
+        let words = line.split_whitespace().collect::<Vec<_>>();
+        match words[..] {
+            ["CREATE", "INDEX", "IF", "NOT", "EXISTS", index, ..]
+            | ["CREATE", "UNIQUE", "INDEX", "IF", "NOT", "EXISTS", index, ..] => {
+                self.indexes.contains(index)
+            }
+            ["ALTER", "TABLE", table, "ADD", "COLUMN", "IF", "NOT", "EXISTS", column, ..] => self
+                .columns
+                .contains(&(table.to_string(), column.to_string())),
+            _ => false,
+        }
+    }
+}
+
 /// Creates or updates every table, column and index. Each statement is
 /// idempotent, so a partly applied run is safe to repeat.
 fn apply_schema(conn: &mut Client) -> Result<()> {
+    let mut conn = SchemaSetup::new(conn)?;
     conn.batch_execute(
             r#"
 -- New databases partition shares by week (see share_partitions.rs). A plain
@@ -8706,8 +8821,12 @@ mod tests {
             .batch_execute(&format!("DELETE FROM {schema}.pool_schema_state"))
             .expect("clear schema fingerprint");
 
+        admin
+            .batch_execute(&format!("DROP INDEX {schema}.idx_shares_job_nonce"))
+            .expect("drop an index for the setup to build");
+
         // A running engine mid-insert holds ROW EXCLUSIVE on shares, so the
-        // setup's CREATE INDEX IF NOT EXISTS (SHARE) has to wait.
+        // setup's CREATE INDEX (SHARE) has to wait.
         let mut first_writer = Client::connect(&url, NoTls).expect("connect writer");
         first_writer
             .batch_execute(&format!(
@@ -8747,6 +8866,138 @@ mod tests {
         admin
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .expect("drop test schema");
+    }
+
+    #[test]
+    fn schema_setup_with_nothing_to_change_ignores_busy_tables_postgres() {
+        let Some(store) = test_store() else {
+            return;
+        };
+        let mut writer = lock_session(&store);
+        // Force the next start through the full setup, with every table held
+        // the way a writer and a vacuum hold it.
+        let tables = writer
+            .query(
+                "SELECT quote_ident(tablename) FROM pg_tables WHERE schemaname = current_schema()",
+                &[],
+            )
+            .expect("list tables")
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>();
+        assert!(tables.len() > 30, "{tables:?}");
+        writer
+            .batch_execute("DELETE FROM pool_schema_state")
+            .expect("clear schema fingerprint");
+        let mut vacuum = lock_session(&store);
+        for (session, mode) in [
+            (&mut writer, "ROW EXCLUSIVE"),
+            (&mut vacuum, "SHARE UPDATE EXCLUSIVE"),
+        ] {
+            session
+                .batch_execute(&format!(
+                    "BEGIN; LOCK TABLE {} IN {mode} MODE",
+                    tables.join(", ")
+                ))
+                .expect("hold every table");
+        }
+
+        let mut setup = lock_session(&store);
+        assert!(vacuum_holds_a_table(&mut setup).unwrap());
+        setup.batch_execute("SET lock_timeout = '50ms'").unwrap();
+        apply_schema(&mut setup).expect("setup needs no lock that writers or vacuums hold");
+    }
+
+    #[test]
+    #[ignore = "needs a server with autovacuum_naptime = 1s"]
+    fn schema_setup_gets_past_an_autovacuum_postgres() {
+        let Some(store) = test_store() else {
+            return;
+        };
+        let mut session = lock_session(&store);
+        let index = "CREATE INDEX idx_share_read_miners_address_time
+             ON share_read_miners(miner,minute) INCLUDE (status,shares,work)";
+        // Dead rows and a tiny cost limit keep an autovacuum busy for minutes.
+        session
+            .batch_execute(
+                "DROP INDEX idx_share_read_miners_address_time;
+                 ALTER TABLE share_read_miners SET (
+                     autovacuum_vacuum_threshold = 1, autovacuum_vacuum_scale_factor = 0,
+                     autovacuum_vacuum_cost_delay = 100, autovacuum_vacuum_cost_limit = 1);
+                 INSERT INTO share_read_miners
+                 SELECT n, repeat('m', 90), 'verified', 1, 1 FROM generate_series(1, 200000) n;
+                 DELETE FROM share_read_miners WHERE minute % 2 = 0",
+            )
+            .expect("leave work for an autovacuum");
+        let waiting = Instant::now();
+        while !vacuum_holds_a_table(&mut session).unwrap() {
+            assert!(
+                waiting.elapsed() < Duration::from_secs(30),
+                "no autovacuum started"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // The short wait alone never gets the lock.
+        session.batch_execute("SET lock_timeout = '500ms'").unwrap();
+        for _ in 0..5 {
+            let err = session.batch_execute(index).expect_err("autovacuum yields");
+            assert!(share_partitions::is_lock_timeout(&err), "{err}");
+        }
+
+        let started = Instant::now();
+        apply_schema_retrying_locks(&mut session).expect("setup");
+        let took = started.elapsed();
+        session
+            .batch_execute("ALTER TABLE share_read_miners SET (autovacuum_enabled = false)")
+            .expect("stop vacuuming");
+        assert!(took < Duration::from_secs(10), "setup took {took:?}");
+        let built: bool = session
+            .query_one(
+                "SELECT to_regclass('idx_share_read_miners_address_time') IS NOT NULL",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert!(built);
+        println!("setup got past the autovacuum in {took:?}");
+    }
+
+    #[test]
+    fn schema_setup_restores_what_is_missing_postgres() {
+        let Some(store) = test_store() else {
+            return;
+        };
+        let mut session = lock_session(&store);
+        let layout = |session: &mut Client| -> Vec<String> {
+            session
+                .query(
+                    "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema()
+                     UNION ALL
+                     SELECT concat_ws(' ', table_name, column_name, data_type, is_nullable, column_default)
+                     FROM information_schema.columns WHERE table_schema = current_schema()
+                     ORDER BY 1",
+                    &[],
+                )
+                .expect("read layout")
+                .into_iter()
+                .map(|row| row.get(0))
+                .collect()
+        };
+        let complete = layout(&mut session);
+        // Dropping a column takes its indexes with it.
+        session
+            .batch_execute(
+                "DROP INDEX idx_shares_job_nonce, idx_monitor_incidents_open_dedupe,
+                     idx_payout_credit_allocations_source_hash;
+                 ALTER TABLE miner_alerts DROP COLUMN telegram_chat_id;
+                 ALTER TABLE payouts DROP COLUMN batch_id;
+                 ALTER TABLE pool_fee_balance_credits DROP COLUMN reversible",
+            )
+            .expect("remove parts of the schema");
+        assert_ne!(layout(&mut session), complete);
+        apply_schema(&mut session).expect("setup");
+        assert_eq!(layout(&mut session), complete);
     }
 
     #[test]
