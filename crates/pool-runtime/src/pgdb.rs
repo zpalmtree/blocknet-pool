@@ -29,6 +29,10 @@ use pool_common::db::{
 };
 
 const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
+/// Span of shares summarized per step while dropping an expired partition.
+const PARTITION_DROP_STEP_SECS: i64 = 60 * 60;
+/// Longest rest between those steps.
+const PARTITION_DROP_MAX_REST: Duration = Duration::from_secs(5);
 /// How long one retention cycle spends deleting expired replay rows.
 const REPLAY_PRUNE_BUDGET: Duration = Duration::from_secs(5 * 60);
 const REPLAY_PRUNE_WINDOW_SECS: i64 = 60 * 60;
@@ -6743,8 +6747,9 @@ impl PostgresStore {
             }
             rollup_shares(
                 &mut tx,
-                "shares",
-                "created_at >= $2 AND created_at < $3",
+                "(SELECT created_at / $1 * $1 AS day_start, miner, worker, status, reject_reason,
+                         1::bigint AS n, difficulty AS work
+                  FROM shares WHERE created_at >= $2 AND created_at < $3) AS expired",
                 &[&SECONDS_PER_DAY, &lower, &upper],
             )?;
             removed += tx
@@ -7198,14 +7203,18 @@ impl PostgresStore {
                 rejected=share_read_minutes.rejected+EXCLUDED.rejected,
                 work=share_read_minutes.work+EXCLUDED.work", &[]
         )?;
+        // Dropping a partition empties millions of rows before statistics catch
+        // up. Row addresses keep the plan linear whatever the planner expects.
         self.conn().execute(
-            "DELETE FROM share_read_miners WHERE (minute,miner,status) IN (
-                SELECT minute,miner,status FROM share_read_miners WHERE shares=0 AND work=0 LIMIT 5000
-             ) AND shares=0 AND work=0", &[])?;
+            "DELETE FROM share_read_miners WHERE ctid = ANY(ARRAY(
+                SELECT ctid FROM share_read_miners WHERE shares=0 AND work=0 LIMIT 5000
+             )) AND shares=0 AND work=0",
+            &[],
+        )?;
         self.conn().execute(
-            "DELETE FROM share_read_minutes WHERE minute IN (
-                SELECT minute FROM share_read_minutes WHERE accepted=0 AND rejected=0 AND work=0 LIMIT 5000
-             ) AND accepted=0 AND rejected=0 AND work=0", &[])?;
+            "DELETE FROM share_read_minutes WHERE ctid = ANY(ARRAY(
+                SELECT ctid FROM share_read_minutes WHERE accepted=0 AND rejected=0 AND work=0 LIMIT 5000
+             )) AND accepted=0 AND rejected=0 AND work=0", &[])?;
         Ok(updated)
     }
 
@@ -7431,12 +7440,12 @@ fn row_to_luck_round(row: &postgres::Row) -> DbLuckRound {
     }
 }
 
-/// Adds the shares on `source` matching `filter` to the daily summaries. `$1`
-/// is [`SECONDS_PER_DAY`]; `filter` may use the remaining `params`.
+/// Adds the shares in `source` to the daily summaries. `source` has the columns
+/// `day_start`, `miner`, `worker`, `status`, `reject_reason`, `n` (shares) and
+/// `work`, and may use `params`.
 fn rollup_shares(
     tx: &mut Transaction<'_>,
     source: &str,
-    filter: &str,
     params: &[&(dyn ToSql + Sync)],
 ) -> Result<()> {
     tx.execute(
@@ -7444,14 +7453,13 @@ fn rollup_shares(
             "INSERT INTO share_daily_summaries
                 (day_start, accepted_count, rejected_count, accepted_difficulty, unique_miners, unique_workers)
              SELECT
-                (created_at / $1) * $1 AS day_start,
-                SUM(CASE WHEN status IN ('verified','provisional') THEN 1 ELSE 0 END)::bigint AS accepted_count,
-                SUM(CASE WHEN status NOT IN ('verified','provisional') THEN 1 ELSE 0 END)::bigint AS rejected_count,
-                SUM(CASE WHEN status IN ('verified','provisional') THEN difficulty ELSE 0 END)::bigint AS accepted_difficulty,
+                day_start,
+                SUM(CASE WHEN status IN ('verified','provisional') THEN n ELSE 0 END)::bigint AS accepted_count,
+                SUM(CASE WHEN status NOT IN ('verified','provisional') THEN n ELSE 0 END)::bigint AS rejected_count,
+                SUM(CASE WHEN status IN ('verified','provisional') THEN work ELSE 0 END)::bigint AS accepted_difficulty,
                 COUNT(DISTINCT miner)::bigint AS unique_miners,
                 COUNT(DISTINCT worker)::bigint AS unique_workers
              FROM {source}
-             WHERE {filter}
              GROUP BY day_start
              ON CONFLICT(day_start) DO UPDATE SET
                 accepted_count = share_daily_summaries.accepted_count + EXCLUDED.accepted_count,
@@ -7468,12 +7476,11 @@ fn rollup_shares(
             "INSERT INTO share_rejection_reason_daily_summaries
                 (day_start, reason, rejected_count)
              SELECT
-                (created_at / $1) * $1 AS day_start,
+                day_start,
                 CASE WHEN COALESCE(BTRIM(reject_reason), '') = '' THEN 'legacy / unknown' ELSE reject_reason END AS reason,
-                COUNT(*)::bigint AS rejected_count
+                SUM(n)::bigint AS rejected_count
              FROM {source}
-             WHERE {filter}
-               AND status NOT IN ('verified','provisional')
+             WHERE status NOT IN ('verified','provisional')
              GROUP BY day_start, reason
              ON CONFLICT(day_start, reason) DO UPDATE SET
                 rejected_count = share_rejection_reason_daily_summaries.rejected_count + EXCLUDED.rejected_count"
@@ -7488,6 +7495,9 @@ fn rollup_shares(
 /// read-projection deltas the share triggers would have written for a DELETE,
 /// in one transaction. Returns the rows removed, or `None` when it stays because
 /// its lock was busy.
+///
+/// Reads the partition an hour of shares at a time and rests after each hour, so
+/// live share writes keep their share of the disk.
 fn drop_share_partition(conn: &mut ManagedClient, name: &str) -> Result<Option<u64>> {
     let table = share_partitions::quote_ident(name);
     let mut tx = conn.transaction()?;
@@ -7496,6 +7506,7 @@ fn drop_share_partition(conn: &mut ManagedClient, name: &str) -> Result<Option<u
     let locked = tx.batch_execute(&format!(
         "SET LOCAL lock_timeout = '{}';
          SET LOCAL statement_timeout = '30min';
+         SET LOCAL work_mem = '64MB';
          LOCK TABLE {table} IN SHARE MODE",
         share_partitions::DDL_LOCK_TIMEOUT
     ));
@@ -7511,36 +7522,74 @@ fn drop_share_partition(conn: &mut ManagedClient, name: &str) -> Result<Option<u
         Err(err) => return Err(err).with_context(|| format!("lock share partition {name}")),
     }
 
-    rollup_shares(&mut tx, &table, "TRUE", &[&SECONDS_PER_DAY])?;
-    // Mirrors capture_share_read_minutes and capture_miner_share_count_delta
-    // for a DELETE of every row, which a DROP does not fire.
-    let rows = tx.query_one(
-        &format!(
-            "WITH removed AS (
-                SELECT created_at / 60 * 60 AS minute, miner,
-                       CASE WHEN status NOT IN ('','verified','provisional')
-                                 THEN CASE WHEN solo THEN 'solo_rejected' ELSE 'rejected' END
-                            WHEN solo THEN 'solo' ELSE status END AS status,
-                       COUNT(*)::bigint AS n, SUM(difficulty)::bigint AS work
-                FROM {table}
-                GROUP BY 1, 2, 3
-             ), minute_deltas AS (
-                INSERT INTO share_read_deltas(minute,miner,status,shares,work)
-                SELECT minute, miner, status, -n, -work FROM removed
-             ), count_deltas AS (
-                INSERT INTO miner_share_count_deltas(miner,accepted,rejected)
-                SELECT miner,
-                       -COALESCE(SUM(n) FILTER (WHERE status IN ('verified','provisional','solo')), 0),
-                       -COALESCE(SUM(n) FILTER (WHERE status NOT IN ('verified','provisional','solo')), 0)
-                FROM removed GROUP BY miner
-             )
-             SELECT COALESCE(SUM(n), 0)::bigint FROM removed"
-        ),
+    tx.batch_execute(
+        "CREATE TEMP TABLE expired_share_days (
+            day_start BIGINT NOT NULL, miner TEXT NOT NULL, worker TEXT NOT NULL,
+            status TEXT NOT NULL, reject_reason TEXT,
+            n BIGINT NOT NULL, work BIGINT NOT NULL
+         ) ON COMMIT DROP",
+    )
+    .context("create expired share rollup table")?;
+    let bounds = tx
+        .query_one(
+            &format!("SELECT MIN(created_at), MAX(created_at) FROM {table}"),
+            &[],
+        )
+        .with_context(|| format!("read the range of share partition {name}"))?;
+    let (first, last): (Option<i64>, Option<i64>) = (bounds.get(0), bounds.get(1));
+    if let (Some(first), Some(last)) = (first, last) {
+        let summarize = tx.prepare(&format!(
+            "INSERT INTO expired_share_days
+             SELECT created_at / $1 * $1, miner, worker, status, reject_reason,
+                    COUNT(*)::bigint, SUM(difficulty)::bigint
+             FROM {table} WHERE created_at >= $2 AND created_at < $3
+             GROUP BY 1, 2, 3, 4, 5"
+        ))?;
+        // Mirrors capture_share_read_minutes for a DELETE of every row, which a
+        // DROP does not fire.
+        let queue_minutes = tx.prepare(&format!(
+            "INSERT INTO share_read_deltas(minute,miner,status,shares,work)
+             SELECT created_at / 60 * 60, miner,
+                    CASE WHEN status NOT IN ('','verified','provisional')
+                              THEN CASE WHEN solo THEN 'solo_rejected' ELSE 'rejected' END
+                         WHEN solo THEN 'solo' ELSE status END,
+                    -COUNT(*), -SUM(difficulty)::bigint
+             FROM {table} WHERE created_at >= $1 AND created_at < $2
+             GROUP BY 1, 2, 3"
+        ))?;
+        let mut lower = first - first.rem_euclid(PARTITION_DROP_STEP_SECS);
+        while lower <= last {
+            let started = Instant::now();
+            let upper = lower + PARTITION_DROP_STEP_SECS;
+            tx.execute(&summarize, &[&SECONDS_PER_DAY, &lower, &upper])
+                .with_context(|| format!("summarize share partition {name}"))?;
+            tx.execute(&queue_minutes, &[&lower, &upper])
+                .with_context(|| format!("queue read deltas for share partition {name}"))?;
+            std::thread::sleep((started.elapsed() / 2).min(PARTITION_DROP_MAX_REST));
+            lower = upper;
+        }
+    }
+
+    rollup_shares(&mut tx, "expired_share_days", &[])?;
+    // Mirrors capture_miner_share_count_delta for the same DELETE.
+    tx.execute(
+        "INSERT INTO miner_share_count_deltas(miner,accepted,rejected)
+         SELECT miner,
+                -SUM(CASE WHEN status IN ('verified','provisional') THEN n ELSE 0 END)::bigint,
+                -SUM(CASE WHEN status IN ('verified','provisional') THEN 0 ELSE n END)::bigint
+         FROM expired_share_days
+         GROUP BY miner",
         &[],
     )
-    .with_context(|| format!("queue read deltas for share partition {name}"))?
-    .get::<_, i64>(0)
-    .max(0) as u64;
+    .with_context(|| format!("queue share count deltas for share partition {name}"))?;
+    let rows = tx
+        .query_one(
+            "SELECT COALESCE(SUM(n), 0)::bigint FROM expired_share_days",
+            &[],
+        )
+        .with_context(|| format!("count the rows of share partition {name}"))?
+        .get::<_, i64>(0)
+        .max(0) as u64;
 
     // Dropping a partition detaches it under ACCESS EXCLUSIVE on `shares`.
     for attempt in 1..=share_partitions::DDL_LOCK_ATTEMPTS {
@@ -12823,6 +12872,85 @@ mod tests {
         store.compact_miner_share_count_deltas().unwrap();
         assert_share_projections_match_raw(&store);
         assert!(store.miner_lifetime_counts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dropping_a_partition_matches_its_raw_rows_postgres() {
+        let Some(store) = test_store() else { return };
+        let week = share_partitions::WEEK_SECS;
+        let base = share_partitions::week_start(now_unix()) - 12 * week;
+        let mut admin = store.open_independent_session().expect("admin session");
+        share_partitions::maintain(&mut admin, base).expect("create old weeks");
+        // Every status, solo or not, over several days, workers and reasons.
+        admin
+            .batch_execute(&format!(
+                "INSERT INTO shares (job_id, miner, worker, difficulty, nonce, status, was_sampled, reject_reason, created_at, solo)
+                 SELECT 'job-' || i % 7, 'miner-' || i % 5, 'rig-' || i % 11, 1 + i % 13, i,
+                        (ARRAY['verified','provisional','rejected','stale',''])[1 + i % 5], FALSE,
+                        (ARRAY[NULL,'',' ','low difficulty share'])[1 + i % 4],
+                        {base} + i::bigint * 1709 % {week}, i % 3 = 0
+                 FROM generate_series(1, 4000) i"
+            ))
+            .expect("insert mixed shares");
+        while store.compact_share_read_minutes().unwrap() > 0 {}
+        while store.compact_miner_share_count_deltas().unwrap() > 0 {}
+        let expected = store
+            .conn()
+            .query(
+                "SELECT created_at / 86400 * 86400,
+                        COUNT(*) FILTER (WHERE status IN ('verified','provisional')),
+                        COUNT(*) FILTER (WHERE status NOT IN ('verified','provisional')),
+                        COALESCE(SUM(difficulty) FILTER (WHERE status IN ('verified','provisional')), 0)::bigint
+                 FROM shares GROUP BY 1 ORDER BY 1",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+            .collect::<Vec<(i64, i64, i64, i64)>>();
+        assert_eq!(expected.len(), 7);
+        let distinct = |store: &PostgresStore, sql: &str| -> Vec<(i64, i64, i64)> {
+            let rows = store.conn().query(sql, &[]).unwrap();
+            rows.iter()
+                .map(|row| (row.get(0), row.get(1), row.get(2)))
+                .collect()
+        };
+        let expected_distinct = distinct(
+            &store,
+            "SELECT created_at / 86400 * 86400, COUNT(DISTINCT miner), COUNT(DISTINCT worker)
+             FROM shares GROUP BY 1 ORDER BY 1",
+        );
+        let reasons_before = reason_totals(&store);
+
+        assert_eq!(
+            store
+                .rollup_and_prune_shares_before(from_unix(base + week + 10))
+                .unwrap(),
+            4000
+        );
+        assert_eq!(daily_share_summaries(&store), expected);
+        assert_eq!(
+            distinct(
+                &store,
+                "SELECT day_start, unique_miners, unique_workers
+                 FROM share_daily_summaries ORDER BY 1"
+            ),
+            expected_distinct
+        );
+        assert_eq!(reason_totals(&store), reasons_before);
+        assert_share_projections_match_raw(&store);
+        while store.compact_share_read_minutes().unwrap() > 0 {}
+        while store.compact_miner_share_count_deltas().unwrap() > 0 {}
+        assert_share_projections_match_raw(&store);
+        let left: i64 = store
+            .conn()
+            .query_one(
+                "SELECT (SELECT COUNT(*) FROM share_read_miners) + (SELECT COUNT(*) FROM share_read_minutes)",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(left, 0, "emptied projection rows are deleted");
     }
 
     #[test]
