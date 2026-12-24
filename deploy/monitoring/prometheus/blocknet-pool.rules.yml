@@ -83,7 +83,7 @@ groups:
           visibility: private
         annotations:
           summary: My Stats requests are failing
-          description: More than 5% of {{ $labels.route }} API requests have failed for 15 minutes. Look for slow queries in pg_stat_activity.
+          description: More than 5% of {{ $labels.route }} API requests have failed for 15 minutes. Check for a stalled API first (bntpool_api_connections, API process CPU), then for slow queries in pg_stat_activity.
 
       - alert: BlocknetPoolStratumDown
         expr: blocknet_pool_monitor_stratum_up == 0
@@ -672,6 +672,45 @@ groups:
         annotations:
           summary: nginx is refusing website and API connections
           description: nginx workers have no connections left, so some website and API requests fail. Mining is not affected. Raise worker_connections in nginx.conf.
+
+      # nginx opens a connection per API request and holds it until the reply, so
+      # a healthy API keeps a few dozen open. nginx can hold about 28,000.
+      - alert: BlocknetPoolApiStalled
+        expr: >-
+          avg_over_time(bntpool_api_connections[10m]) > 2000
+          or increase(bntpool_nginx_api_ports_exhausted_total[15m]) > 0
+        for: 5m
+        keep_firing_for: 15m
+        labels:
+          severity: warning
+          visibility: private
+        annotations:
+          summary: The pool API is stalling
+          description: Website and API requests are piling up faster than the API answers them, so pages are slow or fail. Mining is not affected. Check API process CPU and profile it with perf before looking at queries.
+
+      # Long windows and holds: traffic follows the miners' daily pattern and
+      # would otherwise cross the thresholds many times a day.
+      - alert: BlocknetPoolUplinkHigh
+        expr: 100 * rate(node_network_transmit_bytes_total[2h]) / node_network_speed_bytes > 80
+        for: 30m
+        keep_firing_for: 6h
+        labels:
+          severity: warning
+          visibility: private
+        annotations:
+          summary: Pool host network link is over 80% full
+          description: "{{ $labels.device }} is sending at more than 80% of its speed. Find the largest responses in the nginx access log before the link fills."
+
+      - alert: BlocknetPoolUplinkFull
+        expr: 100 * rate(node_network_transmit_bytes_total[1h]) / node_network_speed_bytes > 95
+        for: 15m
+        keep_firing_for: 6h
+        labels:
+          severity: warning
+          visibility: private
+        annotations:
+          summary: Pool host network link is full
+          description: "{{ $labels.device }} is sending at its full speed, so packets to miners and website visitors are dropped and resent. Reduce the largest responses in the nginx access log or add bandwidth."
 
       - alert: BlocknetPoolNginxMetricsStale
         expr: time() - node_textfile_mtime_seconds{file=~".*bntpool_nginx.prom"} > 900 or absent(bntpool_nginx_connections_exhausted_total)

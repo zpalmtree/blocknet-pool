@@ -97,7 +97,7 @@ tests:
         route: miner_detail
       exp_annotations:
         summary: My Stats requests are failing
-        description: More than 5% of miner_detail API requests have failed for 15 minutes. Look for slow queries in pg_stat_activity.
+        description: More than 5% of miner_detail API requests have failed for 15 minutes. Check for a stalled API first (bntpool_api_connections, API process CPU), then for slow queries in pg_stat_activity.
 - name: Website clients do not count as held miner sockets; leaked ones do
   interval: 1m
   input_series:
@@ -123,3 +123,114 @@ tests:
       exp_annotations:
         summary: Host holds far more TCP sockets than live miners
         description: Check for half-closed (FIN-WAIT) miner sockets on :3333 and the gateway's open descriptors.
+- name: API connections piling up alert; a short burst does not
+  interval: 1m
+  input_series:
+  # Healthy, a two-minute burst, healthy, then stalled.
+  - series: bntpool_api_connections{instance="127.0.0.1:9100",job="node"}
+    values: 30x29 9000x1 30x58 9000x60
+  - series: bntpool_nginx_api_ports_exhausted_total{instance="127.0.0.1:9100",job="node"}
+    values: 0x150
+  alert_rule_test:
+  - eval_time: 45m
+    alertname: BlocknetPoolApiStalled
+    exp_alerts: []
+  - eval_time: 85m
+    alertname: BlocknetPoolApiStalled
+    exp_alerts: []
+  - eval_time: 120m
+    alertname: BlocknetPoolApiStalled
+    exp_alerts:
+    - exp_labels:
+        alertname: BlocknetPoolApiStalled
+        severity: warning
+        visibility: private
+        instance: 127.0.0.1:9100
+        job: node
+      exp_annotations:
+        summary: The pool API is stalling
+        description: Website and API requests are piling up faster than the API answers them, so pages are slow or fail. Mining is not affected. Check API process CPU and profile it with perf before looking at queries.
+- name: nginx running out of ports to the API alerts; a daily log reset does not
+  interval: 1m
+  input_series:
+  - series: bntpool_api_connections{instance="127.0.0.1:9100",job="node"}
+    values: 30x150
+  - series: bntpool_nginx_api_ports_exhausted_total{instance="127.0.0.1:9100",job="node"}
+    values: 500x60 0x60 0+20x30
+  alert_rule_test:
+  - eval_time: 90m
+    alertname: BlocknetPoolApiStalled
+    exp_alerts: []
+  - eval_time: 140m
+    alertname: BlocknetPoolApiStalled
+    exp_alerts:
+    - exp_labels:
+        alertname: BlocknetPoolApiStalled
+        severity: warning
+        visibility: private
+        instance: 127.0.0.1:9100
+        job: node
+      exp_annotations:
+        summary: The pool API is stalling
+        description: Website and API requests are piling up faster than the API answers them, so pages are slow or fail. Mining is not affected. Check API process CPU and profile it with perf before looking at queries.
+- name: The uplink alerts at 80%, then at 95% of the link speed
+  interval: 1m
+  input_series:
+  # 1 Gbit/s link: 2 h at 55 MB/s, 5 h at 106 MB/s, 3 h at 122.8 MB/s, then
+  # 55 MB/s again.
+  - series: node_network_transmit_bytes_total{instance="127.0.0.1:9100",job="node",device="enp4s0"}
+    values: 0+3.3e9x120 402.36e9+6.36e9x299 2311.368e9+7.368e9x179 3633.54e9+3.3e9x700
+  - series: node_network_speed_bytes{instance="127.0.0.1:9100",job="node",device="enp4s0"}
+    values: 125e6x1310
+  alert_rule_test:
+  - eval_time: 115m
+    alertname: BlocknetPoolUplinkHigh
+    exp_alerts: []
+  - eval_time: 400m
+    alertname: BlocknetPoolUplinkHigh
+    exp_alerts:
+    - exp_labels:
+        alertname: BlocknetPoolUplinkHigh
+        severity: warning
+        visibility: private
+        instance: 127.0.0.1:9100
+        job: node
+        device: enp4s0
+      exp_annotations:
+        summary: Pool host network link is over 80% full
+        description: enp4s0 is sending at more than 80% of its speed. Find the largest responses in the nginx access log before the link fills.
+  - eval_time: 400m
+    alertname: BlocknetPoolUplinkFull
+    exp_alerts: []
+  - eval_time: 590m
+    alertname: BlocknetPoolUplinkHigh
+    exp_alerts:
+    - exp_labels:
+        alertname: BlocknetPoolUplinkHigh
+        severity: warning
+        visibility: private
+        instance: 127.0.0.1:9100
+        job: node
+        device: enp4s0
+      exp_annotations:
+        summary: Pool host network link is over 80% full
+        description: enp4s0 is sending at more than 80% of its speed. Find the largest responses in the nginx access log before the link fills.
+  - eval_time: 590m
+    alertname: BlocknetPoolUplinkFull
+    exp_alerts:
+    - exp_labels:
+        alertname: BlocknetPoolUplinkFull
+        severity: warning
+        visibility: private
+        instance: 127.0.0.1:9100
+        job: node
+        device: enp4s0
+      exp_annotations:
+        summary: Pool host network link is full
+        description: enp4s0 is sending at its full speed, so packets to miners and website visitors are dropped and resent. Reduce the largest responses in the nginx access log or add bandwidth.
+  - eval_time: 1290m
+    alertname: BlocknetPoolUplinkHigh
+    exp_alerts: []
+  - eval_time: 1290m
+    alertname: BlocknetPoolUplinkFull
+    exp_alerts: []
