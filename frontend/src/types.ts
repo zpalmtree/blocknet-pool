@@ -139,7 +139,8 @@ interface MinerPendingBlockEstimate {
 
 export interface MinerPendingEstimate {
   estimated_pending: number;
-  blocks: MinerPendingBlockEstimate[];
+  /** Sent only with `include_pending_blocks=true`. */
+  blocks?: MinerPendingBlockEstimate[];
 }
 
 interface MinerPayout {

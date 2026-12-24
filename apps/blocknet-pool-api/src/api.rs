@@ -454,12 +454,13 @@ impl<T: Clone> TimedValueCache<T> {
     }
 }
 
-#[derive(Clone, Serialize)]
 struct MinerBalancePayload {
     min_payout_amount: f64,
     address: String,
     balance: MinerBalanceResponse,
     pending_estimate: MinerPendingEstimate,
+    /// The body with the per-block list, encoded on first use.
+    json_with_blocks: OnceLock<Bytes>,
 }
 
 /// A loaded value with its finished JSON body. Popular miners are requested
@@ -487,6 +488,54 @@ impl<T> std::ops::Deref for CachedResponse<T> {
 fn json_bytes_response(status: StatusCode, json: Bytes) -> Response {
     let headers = [(header::CONTENT_TYPE, "application/json")];
     (status, headers, json).into_response()
+}
+
+impl MinerBalancePayload {
+    /// Clients poll balances constantly and most read only the totals, so the
+    /// per-block list (most of the body) is left out unless requested.
+    fn encode(&self, include_blocks: bool) -> anyhow::Result<Bytes> {
+        #[derive(Serialize)]
+        struct EstimateBody<'a> {
+            estimated_pending: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            blocks: Option<&'a [MinerPendingBlockEstimate]>,
+        }
+        #[derive(Serialize)]
+        struct Body<'a> {
+            min_payout_amount: f64,
+            address: &'a str,
+            balance: &'a MinerBalanceResponse,
+            pending_estimate: EstimateBody<'a>,
+        }
+        let estimate = &self.pending_estimate;
+        Ok(Bytes::from(serde_json::to_vec(&Body {
+            min_payout_amount: self.min_payout_amount,
+            address: &self.address,
+            balance: &self.balance,
+            pending_estimate: EstimateBody {
+                estimated_pending: estimate.estimated_pending,
+                blocks: include_blocks.then_some(estimate.blocks.as_slice()),
+            },
+        })?))
+    }
+
+    fn json_with_blocks(&self) -> anyhow::Result<Bytes> {
+        if let Some(json) = self.json_with_blocks.get() {
+            return Ok(json.clone());
+        }
+        let json = self.encode(true)?;
+        Ok(self.json_with_blocks.get_or_init(|| json).clone())
+    }
+}
+
+fn miner_balance_response_body(balance: &CachedMinerBalance, include_blocks: bool) -> Response {
+    if !include_blocks {
+        return balance.response();
+    }
+    match balance.json_with_blocks() {
+        Ok(json) => json_bytes_response(StatusCode::OK, json),
+        Err(err) => internal_error("failed encoding miner balance", err),
+    }
 }
 
 type CachedMinerBalance = Arc<CachedResponse<MinerBalancePayload>>;
@@ -1599,6 +1648,7 @@ struct PageQuery {
 #[derive(Deserialize)]
 struct MinerBalanceQuery {
     include_pending_estimate: Option<bool>,
+    include_pending_blocks: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -3005,8 +3055,9 @@ async fn handle_miner_balance(
         return private_stats_refused();
     }
     let include_pending_estimate = query.include_pending_estimate.unwrap_or(true);
+    let include_blocks = query.include_pending_blocks.unwrap_or(false);
     if let Some(cached) = state.fresh_miner_balance_payload(&address, include_pending_estimate) {
-        return cached.response();
+        return miner_balance_response_body(&cached, include_blocks);
     }
     if !state.allow_telemetry_miss(&client, PublicTelemetryRouteKind::Miner) {
         return telemetry_rate_limited_response();
@@ -3015,7 +3066,7 @@ async fn handle_miner_balance(
         .cached_miner_balance_payload(&address, include_pending_estimate)
         .await
     {
-        Ok(balance) => balance.response(),
+        Ok(balance) => miner_balance_response_body(&balance, include_blocks),
         Err(err) => internal_error("failed loading miner balance", err),
     }
 }
@@ -5579,7 +5630,7 @@ impl ApiState {
         let fresh = self
             .load_miner_balance_payload(address, include_pending_estimate)
             .await?;
-        let json = Bytes::from(serde_json::to_vec(&fresh)?);
+        let json = fresh.encode(false)?;
         let fresh = Arc::new(CachedResponse { value: fresh, json });
         let mut cache = self.miner_balance_response_cache.lock();
         cache.insert(
@@ -5691,6 +5742,7 @@ impl ApiState {
             address: address.to_string(),
             balance: miner_balance_response(&balance, pending_payout.as_ref()),
             pending_estimate,
+            json_with_blocks: OnceLock::new(),
         };
         record_api_operation_observation(self, "miner_balance_load", started_at.elapsed(), false);
         Ok(payload)
@@ -7921,6 +7973,49 @@ mod tests {
     }
 
     #[test]
+    fn balance_lists_pending_blocks_only_when_requested() {
+        let payload = super::MinerBalancePayload {
+            min_payout_amount: 1.0,
+            address: "miner".to_string(),
+            balance: super::MinerBalanceResponse {
+                pending_confirmed: 5,
+                pending_queued: 6,
+                paid: 7,
+            },
+            pending_estimate: super::MinerPendingEstimate {
+                estimated_pending: 42,
+                blocks: vec![super::MinerPendingBlockEstimate {
+                    height: 9,
+                    hash: "hash".to_string(),
+                    solo: false,
+                    estimated_credit: 42,
+                    credit_withheld: false,
+                    validation_state: super::PendingPreviewValidation::Ready,
+                    validation_detail: String::new(),
+                    confirmations_remaining: 3,
+                    timestamp: UNIX_EPOCH,
+                }],
+            },
+            json_with_blocks: Default::default(),
+        };
+        let decode =
+            |json: axum::body::Bytes| serde_json::from_slice::<serde_json::Value>(&json).unwrap();
+        let compact = decode(payload.encode(false).unwrap());
+        assert_eq!(compact["balance"]["pending_confirmed"], 5);
+        assert_eq!(compact["balance"]["paid"], 7);
+        assert_eq!(compact["pending_estimate"]["estimated_pending"], 42);
+        assert!(compact["pending_estimate"].get("blocks").is_none());
+
+        let mut full = decode(payload.json_with_blocks().unwrap());
+        assert_eq!(full["pending_estimate"]["blocks"][0]["height"], 9);
+        full["pending_estimate"]
+            .as_object_mut()
+            .unwrap()
+            .remove("blocks");
+        assert_eq!(full, compact);
+    }
+
+    #[test]
     fn miner_cache_hits_share_one_encoded_body_postgres() {
         let state = test_api_state(require_test_store!());
         let runtime = test_runtime();
@@ -7933,10 +8028,8 @@ mod tests {
                 .fresh_miner_balance_payload("shared-body-miner", true)
                 .unwrap();
             assert!(Arc::ptr_eq(&loaded, &hit));
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&hit.json).unwrap(),
-                serde_json::to_value(&hit.value).unwrap()
-            );
+            let full = hit.json_with_blocks().unwrap();
+            assert_eq!(full.as_ptr(), hit.json_with_blocks().unwrap().as_ptr());
 
             let loaded = state
                 .cached_miner_detail_payload("shared-body-miner")
@@ -8013,6 +8106,7 @@ mod tests {
                 Path("budget-cached-miner".to_string()),
                 Query(MinerBalanceQuery {
                     include_pending_estimate: Some(false),
+                    include_pending_blocks: None,
                 }),
                 client.clone(),
                 State(state.clone()),
@@ -8025,6 +8119,7 @@ mod tests {
                 Path("budget-uncached-miner".to_string()),
                 Query(MinerBalanceQuery {
                     include_pending_estimate: Some(false),
+                    include_pending_blocks: None,
                 }),
                 client.clone(),
                 State(state.clone()),

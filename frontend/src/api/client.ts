@@ -265,7 +265,8 @@ export function createApiClient(getApiKey: () => string, showError: (message: st
     },
     getMinerBalance: (address: string, includePendingEstimate = true) =>
       fetchJson<MinerBalancePayload>(
-        `/api/miner/${encodeURIComponent(address)}/balance?include_pending_estimate=${includePendingEstimate ? 'true' : 'false'}`
+        // The per-block list is only sent on request; My Stats shows it.
+        `/api/miner/${encodeURIComponent(address)}/balance?include_pending_estimate=${includePendingEstimate}&include_pending_blocks=${includePendingEstimate}`
       ),
     getMinerHashrate: (address: string, range: string) =>
       fetchJson<HashratePoint[]>(`/api/miner/${encodeURIComponent(address)}/hashrate?range=${encodeURIComponent(range)}`, { cacheMs: 10_000 }),

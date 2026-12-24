@@ -369,6 +369,9 @@ Accepted header:
 Paged/filterable list endpoints:
 
 - Shared query params: `limit`, `offset`.
+- `GET /api/miner/{address}/balance`: `include_pending_estimate` (default
+  `true`), `include_pending_blocks` (default `false`; `true` adds the per-block
+  list as `pending_estimate.blocks`).
 - `GET /api/miners`: `search`, `sort`.
 - `GET /api/blocks`: `status`.
 
