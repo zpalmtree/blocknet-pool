@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::path::{Path as FsPath, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
@@ -341,7 +341,8 @@ fn sort_workers_for_miner(
 pub(crate) struct ApiState {
     miner_release: pool_runtime::miner_release::MinerRelease,
     site_metrics: Arc<crate::site_metrics::SiteMetrics>,
-    config: Config,
+    /// Shared: the router clones this state several times per request.
+    config: Arc<Config>,
     store: Arc<PoolStore>,
     jobs: Arc<JobManager>,
     node: Arc<NodeClient>,
@@ -420,7 +421,7 @@ struct PendingEstimateSnapshotCache {
     updated_at: Option<Instant>,
     last_requested_at: Option<Instant>,
     chain_height: Option<u64>,
-    values: HashMap<String, MinerPendingEstimate>,
+    values: Arc<HashMap<String, MinerPendingEstimate>>,
     refresh_in_flight: bool,
 }
 
@@ -461,19 +462,62 @@ struct MinerBalancePayload {
     pending_estimate: MinerPendingEstimate,
 }
 
-type MinerBalanceResponseCache = TimedMapCache<MinerBalancePayload>;
+/// A loaded value with its finished JSON body. Popular miners are requested
+/// thousands of times per second, so cache hits must share one allocation
+/// instead of copying and encoding every worker or block again.
+struct CachedResponse<T> {
+    value: T,
+    json: Bytes,
+}
+
+impl<T> CachedResponse<T> {
+    fn response(&self) -> Response {
+        json_bytes_response(StatusCode::OK, self.json.clone())
+    }
+}
+
+impl<T> std::ops::Deref for CachedResponse<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+fn json_bytes_response(status: StatusCode, json: Bytes) -> Response {
+    let headers = [(header::CONTENT_TYPE, "application/json")];
+    (status, headers, json).into_response()
+}
+
+type CachedMinerBalance = Arc<CachedResponse<MinerBalancePayload>>;
+type MinerBalanceResponseCache = TimedMapCache<CachedMinerBalance>;
 
 fn miner_balance_cache_key(address: &str, include_pending_estimate: bool) -> String {
     format!("{address}:{include_pending_estimate}")
 }
 
-#[derive(Clone)]
 struct MinerDetailPayload {
     found: bool,
     body: MinerDetailResponse,
+    /// The body for visitors when the owner hides worker names, encoded on
+    /// first use.
+    hidden_names_json: OnceLock<Bytes>,
 }
 
-type MinerDetailResponseCache = TimedMapCache<MinerDetailPayload>;
+impl MinerDetailPayload {
+    fn hidden_names_json(&self) -> anyhow::Result<Bytes> {
+        if let Some(json) = self.hidden_names_json.get() {
+            return Ok(json.clone());
+        }
+        let mut body = self.body.clone();
+        hide_worker_names(&mut body);
+        let json = Bytes::from(serde_json::to_vec(&body)?);
+        Ok(self.hidden_names_json.get_or_init(|| json).clone())
+    }
+}
+
+type CachedMinerDetail = Arc<CachedResponse<MinerDetailPayload>>;
+type MinerDetailResponseCache = TimedMapCache<CachedMinerDetail>;
 
 // Serialize cache checks and refreshes per key. Waiting requests recheck the
 // cache after the first loader completes, instead of queuing duplicate database
@@ -839,7 +883,7 @@ struct MinerDetailResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     payout_account: Option<PayoutAccountResponse>,
     /// Present when the account has many direct Stratum connections that a
-    /// farm proxy could combine. Filled per request from the live snapshot.
+    /// farm proxy could combine, as of the live snapshot at load time.
     #[serde(skip_serializing_if = "Option::is_none")]
     farm_proxy_hint: Option<FarmProxyHintResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2510,7 +2554,7 @@ async fn handle_daemon_logs_stream(
 }
 
 async fn stream_daemon_logs(
-    config: Config,
+    config: Arc<Config>,
     tail: usize,
     tx: mpsc::Sender<Result<Vec<u8>, Infallible>>,
 ) {
@@ -2962,17 +3006,18 @@ async fn handle_miner_balance(
     }
     let include_pending_estimate = query.include_pending_estimate.unwrap_or(true);
     if let Some(cached) = state.fresh_miner_balance_payload(&address, include_pending_estimate) {
-        return Json(cached).into_response();
+        return cached.response();
     }
     if !state.allow_telemetry_miss(&client, PublicTelemetryRouteKind::Miner) {
         return telemetry_rate_limited_response();
     }
-    json_result(
-        state
-            .cached_miner_balance_payload(&address, include_pending_estimate)
-            .await,
-        "failed loading miner balance",
-    )
+    match state
+        .cached_miner_balance_payload(&address, include_pending_estimate)
+        .await
+    {
+        Ok(balance) => balance.response(),
+        Err(err) => internal_error("failed loading miner balance", err),
+    }
 }
 
 async fn handle_miner(
@@ -2991,7 +3036,7 @@ async fn handle_miner(
         None => state.cached_miner_detail_payload(&address).await,
     };
     match payload {
-        Ok(mut payload) => {
+        Ok(payload) => {
             let view = if payload.found {
                 state
                     .miner_settings
@@ -3000,7 +3045,7 @@ async fn handle_miner(
             } else {
                 crate::miner_settings::PublicView::Full
             };
-            match view {
+            let json = match view {
                 crate::miner_settings::PublicView::Private => {
                     return private_stats_response(
                         StatusCode::OK,
@@ -3018,25 +3063,21 @@ async fn handle_miner(
                         }),
                     );
                 }
-                crate::miner_settings::PublicView::HideNames => {
-                    hide_worker_names(&mut payload.body)
-                }
-                crate::miner_settings::PublicView::Full => {}
-            }
+                crate::miner_settings::PublicView::HideNames => match payload.hidden_names_json() {
+                    Ok(json) => json,
+                    Err(err) => return internal_error("failed encoding miner data", err),
+                },
+                crate::miner_settings::PublicView::Full => payload.json.clone(),
+            };
             if payload.found {
-                payload.body.farm_proxy_hint = state
-                    .persisted_runtime_snapshot()
-                    .await
-                    .and_then(|snapshot| snapshot.farm_proxy_candidates.get(&address).copied())
-                    .map(|direct_connections| FarmProxyHintResponse { direct_connections });
-                let mut response = Json(payload.body).into_response();
+                let mut response = json_bytes_response(StatusCode::OK, json);
                 // Names differ per viewer when hidden.
                 response
                     .headers_mut()
                     .insert(header::VARY, HeaderValue::from_static("Cookie"));
                 response
             } else {
-                (StatusCode::NOT_FOUND, Json(payload.body)).into_response()
+                json_bytes_response(StatusCode::NOT_FOUND, json)
             }
         }
         Err(err) => internal_error("failed loading miner data", err),
@@ -3544,7 +3585,7 @@ fn pending_estimate_snapshot_needs_refresh(
 fn replace_pending_estimate_snapshot(
     cache: &mut PendingEstimateSnapshotCache,
     chain_height: u64,
-    values: HashMap<String, MinerPendingEstimate>,
+    values: Arc<HashMap<String, MinerPendingEstimate>>,
     now: Instant,
 ) {
     cache.updated_at = Some(now);
@@ -4748,7 +4789,7 @@ impl ApiState {
             miner_release: pool_runtime::miner_release::MinerRelease::new(
                 &config.latest_miner_version,
             ),
-            config,
+            config: Arc::new(config),
             store,
             jobs,
             node,
@@ -4872,7 +4913,7 @@ impl ApiState {
         &self,
         address: &str,
         include_pending_estimate: bool,
-    ) -> Option<MinerBalancePayload> {
+    ) -> Option<CachedMinerBalance> {
         let value = self.miner_balance_response_cache.lock().get(
             &miner_balance_cache_key(address, include_pending_estimate),
             MINER_BALANCE_RESPONSE_CACHE_TTL,
@@ -4882,7 +4923,7 @@ impl ApiState {
         Some(value)
     }
 
-    fn fresh_miner_detail_payload(&self, address: &str) -> Option<MinerDetailPayload> {
+    fn fresh_miner_detail_payload(&self, address: &str) -> Option<CachedMinerDetail> {
         let value = self.miner_detail_response_cache.lock().get(
             address,
             MINER_DETAIL_RESPONSE_CACHE_TTL,
@@ -5401,7 +5442,7 @@ impl ApiState {
                         cache.refresh_in_flight = true;
                         schedule_refresh = true;
                     }
-                    cached_values = Some(cache.values.clone());
+                    cached_values = Some(Arc::clone(&cache.values));
                 } else if !cache.refresh_in_flight {
                     cache.refresh_in_flight = true;
                     should_load = true;
@@ -5445,10 +5486,7 @@ impl ApiState {
         });
     }
 
-    async fn load_pending_estimate_snapshot(
-        &self,
-        chain_height: u64,
-    ) -> anyhow::Result<HashMap<String, MinerPendingEstimate>> {
+    async fn load_pending_estimate_snapshot(&self, chain_height: u64) -> anyhow::Result<()> {
         let store = Arc::clone(&self.store);
         let cfg = self.config.clone();
         let now = SystemTime::now();
@@ -5470,11 +5508,11 @@ impl ApiState {
                 replace_pending_estimate_snapshot(
                     &mut cache,
                     chain_height,
-                    values.clone(),
+                    Arc::new(values),
                     Instant::now(),
                 );
                 self.pending_estimate_snapshot_notify.notify_waiters();
-                Ok(values)
+                Ok(())
             }
             Err(err) => {
                 record_api_operation_observation(
@@ -5495,7 +5533,7 @@ impl ApiState {
     async fn refresh_pending_estimate_snapshot(&self, chain_height: u64) {
         let started_at = Instant::now();
         match self.load_pending_estimate_snapshot(chain_height).await {
-            Ok(_) => {
+            Ok(()) => {
                 record_api_task_observation(
                     self,
                     "pending_estimate_snapshot_refresh",
@@ -5519,7 +5557,7 @@ impl ApiState {
         &self,
         address: &str,
         include_pending_estimate: bool,
-    ) -> anyhow::Result<MinerBalancePayload> {
+    ) -> anyhow::Result<CachedMinerBalance> {
         let cache_key = miner_balance_cache_key(address, include_pending_estimate);
         let _refresh = self
             .cache_refresh_locks
@@ -5541,10 +5579,12 @@ impl ApiState {
         let fresh = self
             .load_miner_balance_payload(address, include_pending_estimate)
             .await?;
+        let json = Bytes::from(serde_json::to_vec(&fresh)?);
+        let fresh = Arc::new(CachedResponse { value: fresh, json });
         let mut cache = self.miner_balance_response_cache.lock();
         cache.insert(
             cache_key,
-            fresh.clone(),
+            Arc::clone(&fresh),
             MINER_BALANCE_RESPONSE_CACHE_TTL,
             MINER_BALANCE_RESPONSE_CACHE_MAX_ENTRIES,
         );
@@ -5554,7 +5594,7 @@ impl ApiState {
     async fn cached_miner_detail_payload(
         &self,
         address: &str,
-    ) -> anyhow::Result<MinerDetailPayload> {
+    ) -> anyhow::Result<CachedMinerDetail> {
         let cache_key = address.to_string();
         let _refresh = self
             .cache_refresh_locks
@@ -5574,10 +5614,12 @@ impl ApiState {
 
         self.performance.caches.record_miss("miner_detail");
         let fresh = self.load_miner_detail_payload(address).await?;
+        let json = Bytes::from(serde_json::to_vec(&fresh.body)?);
+        let fresh = Arc::new(CachedResponse { value: fresh, json });
         let mut cache = self.miner_detail_response_cache.lock();
         cache.insert(
             cache_key,
-            fresh.clone(),
+            Arc::clone(&fresh),
             MINER_DETAIL_RESPONSE_CACHE_TTL,
             MINER_DETAIL_RESPONSE_CACHE_MAX_ENTRIES,
         );
@@ -5813,6 +5855,15 @@ impl ApiState {
             })
             .collect::<Vec<_>>();
 
+        let farm_proxy_hint = if has_any_activity {
+            self.persisted_runtime_snapshot()
+                .await
+                .and_then(|snapshot| snapshot.farm_proxy_candidates.get(address).copied())
+                .map(|direct_connections| FarmProxyHintResponse { direct_connections })
+        } else {
+            None
+        };
+
         let body = MinerDetailResponse {
             shares: share_rows,
             mining_since,
@@ -5832,13 +5883,14 @@ impl ApiState {
                     .shared_exchange_name(&address)
                     .map(str::to_owned),
             }),
-            farm_proxy_hint: None,
+            farm_proxy_hint,
             error: (!has_any_activity).then(|| "miner not found".to_string()),
         };
 
         let payload = MinerDetailPayload {
             found: has_any_activity,
             body,
+            hidden_names_json: OnceLock::new(),
         };
         record_api_operation_observation(self, "miner_detail_load", started_at.elapsed(), false);
         Ok(payload)
@@ -7636,7 +7688,9 @@ mod tests {
         );
         assert_eq!(info["shared_exchange_addresses"], serde_json::json!([]));
         assert_eq!(info["payout_memos_enabled"], false);
-        state.config.runtime.enforce_shared_exchange_memos = true;
+        Arc::make_mut(&mut state.config)
+            .runtime
+            .enforce_shared_exchange_memos = true;
         let info = response_json(
             &runtime,
             runtime
@@ -7864,6 +7918,42 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime")
+    }
+
+    #[test]
+    fn miner_cache_hits_share_one_encoded_body_postgres() {
+        let state = test_api_state(require_test_store!());
+        let runtime = test_runtime();
+        runtime.block_on(async {
+            let loaded = state
+                .cached_miner_balance_payload("shared-body-miner", true)
+                .await
+                .unwrap();
+            let hit = state
+                .fresh_miner_balance_payload("shared-body-miner", true)
+                .unwrap();
+            assert!(Arc::ptr_eq(&loaded, &hit));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&hit.json).unwrap(),
+                serde_json::to_value(&hit.value).unwrap()
+            );
+
+            let loaded = state
+                .cached_miner_detail_payload("shared-body-miner")
+                .await
+                .unwrap();
+            let hit = state
+                .fresh_miner_detail_payload("shared-body-miner")
+                .unwrap();
+            assert!(Arc::ptr_eq(&loaded, &hit));
+            let hidden = hit.hidden_names_json().unwrap();
+            assert_eq!(hidden.as_ptr(), hit.hidden_names_json().unwrap().as_ptr());
+
+            let response = hit.response();
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(body.as_ptr(), hit.json.as_ptr());
+        });
     }
 
     #[test]
@@ -8186,7 +8276,7 @@ mod tests {
             updated_at: Some(now - MINER_PENDING_ESTIMATE_REFRESH_AFTER - Duration::from_secs(1)),
             last_requested_at: Some(now),
             chain_height: Some(100),
-            values: HashMap::new(),
+            values: Arc::default(),
             refresh_in_flight: false,
         };
         let cold_stale = PendingEstimateSnapshotCache {
@@ -8195,14 +8285,14 @@ mod tests {
                 now - MINER_PENDING_ESTIMATE_HOT_WINDOW - Duration::from_secs(1),
             ),
             chain_height: Some(100),
-            values: HashMap::new(),
+            values: Arc::default(),
             refresh_in_flight: false,
         };
         let hot_fresh = PendingEstimateSnapshotCache {
             updated_at: Some(now),
             last_requested_at: Some(now),
             chain_height: Some(100),
-            values: HashMap::new(),
+            values: Arc::default(),
             refresh_in_flight: false,
         };
 
@@ -8226,7 +8316,7 @@ mod tests {
             updated_at: Some(now - MINER_PENDING_ESTIMATE_REFRESH_AFTER - Duration::from_secs(1)),
             last_requested_at: Some(now),
             chain_height: Some(77),
-            values: HashMap::new(),
+            values: Arc::default(),
             refresh_in_flight: false,
         };
 
